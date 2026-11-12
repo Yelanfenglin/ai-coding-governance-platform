@@ -69,8 +69,32 @@ python -m app.run
 | `CONTROL_EXPECTED_INCARNATION` | PITR 恢复门禁的外部期望值；不能存 PG 或镜像 |
 | `CONTROL_COOKIE_SECURE` | 生产 true |
 
-## 仍需 D3 后续补的
+## 团队作用域端点（D3）
 
-- `/health/ready` 只展示 `dispatch_enabled`，**不参与 ready 判定**；§3.4 的
-  `dispatch_enabled AND DB.incarnation_id = env.expected` 双重门禁要在 offer/claim 路径实现。
-- `control_api_app` 的占位密码不能用于生产；登录/CSRF/RBAC 尚未实现。
+- `GET /api/v1/teams/{team_id}/overview` 由 `Depends(require_team_role("member"))` 保护：
+  匿名 **401**、非成员/跨团队 **404**、角色不足 **403**、member/admin **200**。
+- 通过 RBAC 后调用 `set_tenant_context` 绑定 `app.team_id`，响应里返回
+  `tenant_context` 与 `visible_tickets`（受 RLS 限制），可直接确认租户上下文接上了，
+  而不只是看状态码。
+- 可复现负测：`python scripts/verify_rbac.py`（真实容器 + 真实 PG，临时 fixture
+  无论成败都在 finally 里清理）。`tests/test_team_overview.py` 覆盖 401 与角色判定单测。
+
+## 恢复门禁（§3.4，已落地为可复用基础设施）
+
+- `app/dispatch_gate.py`：`evaluate_dispatch_gate(session)` 返回 `allowed / reason`，
+  `assert_dispatch_allowed(session)` 在拒绝时抛 `DispatchGateError`（调用方必须 fail-closed，
+  不能吞异常）。检查顺序：cluster_meta 存在 → `dispatch_enabled` → 外部
+  `CONTROL_EXPECTED_INCARNATION` 存在 → DB `incarnation_id` 等于外部值。
+- 外部期望值**不能存 PG 或镜像**，否则 PITR 会把它一起回滚；未配置时一律拒绝派工。
+- `/health/ready` 在 `checks.dispatch_gate` 暴露 `{allowed, reason}`，但**不改变 ready 语义**：
+  D6 接 offer/claim 之前不派工，容器仍应 healthy。看到
+  `allowed=false, reason=expected_incarnation_missing` 是预期状态，不是故障。
+- 恢复/上线流程：`dispatch_enabled=false` → 生成新的库外 UUID → 恢复 PG →
+  把 `cluster_meta.incarnation_id` 与外部值对齐 → 置 `dispatch_enabled=true`。
+  compose 里 `CONTROL_EXPECTED_INCARNATION` 目前为空，D6 接入前必须填。
+- 端点尚未接入：D6 在 offer/claim 入口调用 `assert_dispatch_allowed`。
+
+## 仍需后续补的
+
+- `control_api_app` 的占位密码不能用于生产。
+- D4：projects / conversations / tickets + 幂等键 + Prompt 三态。

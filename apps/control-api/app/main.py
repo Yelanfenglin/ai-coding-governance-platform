@@ -6,7 +6,9 @@ from fastapi import FastAPI
 from sqlalchemy import text
 
 from .db import SessionLocal, app_role_state, engine, set_app_role
+from .dispatch_gate import evaluate_dispatch_gate
 from .routes.auth import router as auth_router
+from .routes.teams import router as teams_router
 from .settings import settings
 
 
@@ -18,6 +20,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="Control API", version="0.1.0", lifespan=lifespan)
 app.include_router(auth_router)
+app.include_router(teams_router)
 
 
 @app.get("/health/live")
@@ -38,6 +41,10 @@ async def ready() -> dict[str, object]:
                     text("select incarnation_id, dispatch_enabled from control.cluster_meta where id")
                 )
             ).first()
+            # 门禁状态必须可见：否则「容器 healthy、派工却全被拒」会成为运维盲区。
+            # 不改变 ready 语义——D6 接 offer/claim 之前不派工，容器仍应就绪。
+            gate = await evaluate_dispatch_gate(session)
+            checks["dispatch_gate"] = {"allowed": gate.allowed, "reason": gate.reason}
         checks["database"] = True
         checks["incarnation_id"] = str(row[0]) if row else None
         checks["dispatch_enabled"] = bool(row[1]) if row else None
