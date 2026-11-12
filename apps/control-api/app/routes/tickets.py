@@ -247,6 +247,76 @@ async def get_ticket(
     }
 
 
+@item_router.get("/{ticket_id}/audit")
+async def ticket_audit(
+    team_id: UUID,
+    ticket_id: UUID,
+    auth: AuthContext = Depends(require_team_role("member")),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    """工单时间线：ticket_events 与 audit_events 合并按时间排序。
+
+    ticket_events 带服务端序号（ticket_sequence），是事件真相；
+    audit_events 是操作审计，两者共用一个时间轴便于展示。
+    """
+    await set_tenant_context(session, team_id, auth.user_id)
+    ticket = (
+        await session.execute(
+            text("select id from control.tickets where id = :id and team_id = :t"),
+            {"id": str(ticket_id), "t": str(team_id)},
+        )
+    ).first()
+    if ticket is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="ticket not found")
+
+    events = (
+        await session.execute(
+            text(
+                "select ticket_sequence, type, payload, emitted_at "
+                "from control.ticket_events where ticket_id = :id and team_id = :t "
+                "order by ticket_sequence"
+            ),
+            {"id": str(ticket_id), "t": str(team_id)},
+        )
+    ).all()
+    audits = (
+        await session.execute(
+            text(
+                "select action, resource_type, resource_id, metadata, result, created_at "
+                "from control.audit_events "
+                "where team_id = :t and resource_id = :id order by created_at"
+            ),
+            {"t": str(team_id), "id": str(ticket_id)},
+        )
+    ).all()
+
+    timeline: list[dict[str, object]] = [
+        {
+            "source": "ticket_event",
+            "sequence": int(row[0]),
+            "type": row[1],
+            "payload": row[2],
+            "at": _stamp(row[3]),
+        }
+        for row in events
+    ]
+    timeline.extend(
+        {
+            "source": "audit_event",
+            "sequence": None,
+            "type": row[0],
+            "payload": row[3],
+            "result": row[4],
+            "at": _stamp(row[5]),
+            "resource_type": row[1],
+            "resource_id": str(row[2]),
+        }
+        for row in audits
+    )
+    timeline.sort(key=lambda entry: str(entry["at"]))
+    return {"ticket_id": str(ticket_id), "timeline": timeline}
+
+
 @item_router.post("/{ticket_id}/transitions")
 async def transition_ticket(
     team_id: UUID,

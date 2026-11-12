@@ -74,6 +74,19 @@ def b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
+def get_json(base: str, path: str, cookie: str) -> tuple[int, dict]:
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(base + path, headers={"Cookie": cookie}, method="GET")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=10) as response:
+            return response.status, json.loads(response.read().decode() or "{}")
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode() or "{}")
+
+
 def post_json(base: str, path: str, body: dict, cookie: str) -> tuple[int, dict]:
     import urllib.error
     import urllib.request
@@ -207,9 +220,17 @@ insert into control.workspace_bindings (
         executed: list[str] = []
         seen_prompt: list[str] = []
 
-        async def fake_runner(runner_args, *, event_sink=None, **_kwargs):
-            executed.append("run")
-            seen_prompt.append(str(runner_args.question))
+        async def fake_runner(runner_args, *, cancel_event=None, event_sink=None, **_kwargs):
+            question = str(runner_args.question)
+            executed.append(question)
+            if "cancel me" in question:
+                event_sink({"step": "started"})
+                for _ in range(200):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return 130
+                    await asyncio.sleep(0.05)
+                return 1
+            seen_prompt.append(question)
             event_sink({"step": "plan"})
             event_sink({"step": "apply"})
             return 0
@@ -247,11 +268,62 @@ insert into control.workspace_bindings (
         daemon_events = [r for r in event_rows if r[1] not in ("", None)]
         outbox_left = journal.pending_events(assignment_id)
 
+        # 在线 cancel：daemon 执行中收到 cancel.request → cancel_event → cancel_ack
+        cancel_prompt = "D6E: cancel me"
+        code, created2 = await asyncio.to_thread(
+            post_json, args.base_url, f"/api/v1/teams/{team}/projects/{project}/tickets",
+            {"conversation_id": conv, "idempotency_key": "d6e-t2",
+             "request_hash": "r2", "policy_version": "v1", "prompt": cancel_prompt},
+            cookie)
+        ticket2 = created2["id"]
+        code, dispatched2 = await asyncio.to_thread(
+            post_json, args.base_url, f"/api/v1/teams/{team}/tickets/{ticket2}/dispatch",
+            {"device_id": device, "workspace_binding_id": binding}, cookie)
+
+        state2 = ""
+        for _ in range(40):
+            row = await asyncio.to_thread(
+                psql, "select state from control.assignments "
+                      f"where ticket_id = '{ticket2}'", tuples_only=True)
+            if row.stdout.strip() == "CLAIMED":
+                break
+            await asyncio.sleep(0.5)
+
+        code, cancelled = await asyncio.to_thread(
+            post_json, args.base_url, f"/api/v1/teams/{team}/tickets/{ticket2}/cancel",
+            {"reason": "e2e"}, cookie)
+        for _ in range(60):
+            row = await asyncio.to_thread(
+                psql, "select t.status, a.state from control.tickets t "
+                      "join control.assignments a on a.ticket_id = t.id "
+                      f"where t.id = '{ticket2}'", tuples_only=True)
+            state2 = row.stdout.strip()
+            if state2 == "CANCELLED|CANCELLED":
+                break
+            await asyncio.sleep(0.5)
+        # 服务端 CANCELLED 时 daemon 才刚收到 cancel_ack，落 journal 有毫秒级延迟。
+        journal2: dict = {}
+        for _ in range(25):
+            journal2 = journal.load(dispatched2["assignment_id"]) or {}
+            if journal2.get("state") == "cancelled":
+                break
+            await asyncio.sleep(0.2)
+
+        code, audit = await asyncio.to_thread(
+            get_json, args.base_url, f"/api/v1/teams/{team}/tickets/{ticket}/audit", cookie)
+        timeline_rows = audit.get("timeline", [])
+
         checks = [
+            ("audit timeline merges ticket events",
+             code == 200 and len(timeline_rows) == 6
+             and timeline_rows[0]["type"] == "ticket.created"),
             ("offer delivered to online device", bool(dispatched.get("delivered"))),
             ("prompt reached daemon verbatim", seen_prompt == [prompt_text]),
-            ("daemon executed offer once", executed == ["run"]),
+            ("daemon executed offer once", executed.count(prompt_text) == 1),
             ("ticket COMPLETED / assignment FINISHED", state == "COMPLETED|FINISHED"),
+            ("online cancel delivered", bool(cancelled.get("delivered"))),
+            ("cancelled end to end", state2 == "CANCELLED|CANCELLED"),
+            ("daemon journal cancelled", journal2.get("state") == "cancelled"),
             ("two daemon events persisted with source_sequence",
              [r[1] for r in daemon_events] == ["1", "2"]),
             ("server ticket_sequence is consecutive",

@@ -283,4 +283,16 @@ python -m app.run
 
   7 项：在线投递、Prompt 原文到达 daemon、只执行一次、COMPLETED/FINISHED、
   daemon 事件带 `source_sequence`、服务端 `ticket_sequence` 连续、outbox 清空。
-- 剩余：cancel 仍靠重连补发，还没有在线主动推送。
+- **在线 cancel**：cancel 端点 commit 后向在线设备推 `cancel.request`（返回 `delivered`）；
+  daemon 收到即 `cancel_event.set()`，执行结束后走 **`cancel_ack`** 而不是
+  `assignment.final`——服务端此时已把 assignment 置 `INTERRUPTED`，发 final 会被 409。
+  离线仍靠重连补偿。
+- **审计时间线**：`GET /api/v1/teams/{team_id}/tickets/{ticket_id}/audit` 把
+  `ticket_events`（带 `ticket_sequence`）与 `audit_events`（`metadata`/`result`）
+  合并按时间排序，跨团队 404。注意 `audit_events` 的列是 `metadata` 不是 `payload`。
+  目前审计写入尚未接（timeline 主要来自 ticket_events）。
+- 端到端 11 项：审计时间线、在线投递、Prompt 原文、只执行一次、COMPLETED/FINISHED、
+  在线 cancel、CANCELLED、daemon journal cancelled、daemon 事件序号、服务端序号连续、
+  outbox 清空。
+- 剩余：**Diff 工件**（daemon 生成 workspace diff → `artifacts(kind=diff)` →
+  下载校验 + 写审计）。

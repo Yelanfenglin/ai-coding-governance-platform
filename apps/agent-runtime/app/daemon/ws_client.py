@@ -136,7 +136,7 @@ class DeviceClient:
                 event = self._cancel_events.get(str(message.get("assignment_id") or ""))
                 if event is not None:
                     event.set()
-            elif kind in ("claim_ack", "ack_ack", "final_ack", "error"):
+            elif kind in ("claim_ack", "ack_ack", "final_ack", "cancel_ack", "error"):
                 future = self._pending.pop(str(message.get("assignment_id") or ""), None)
                 if future is not None and not future.done():
                     future.set_result(message)
@@ -196,6 +196,20 @@ class DeviceClient:
 
             if events:
                 await self._send_events(ws, assignment_id, epoch, events)
+
+            # cancel 后服务端已把 assignment 置 INTERRUPTED，此时再发 assignment.final
+            # 会被 409 拒绝；必须走 cancel_ack 把状态收口成 CANCELLED。
+            if cancel_event.is_set():
+                ack = await self._request(
+                    ws,
+                    {"type": "cancel_ack", "assignment_id": assignment_id,
+                     "lease_epoch": epoch},
+                    assignment_id,
+                )
+                if ack.get("type") == "cancel_ack":
+                    self.journal.mark(assignment_id, "cancelled")
+                return
+
             final = await self._request(
                 ws,
                 {"type": "assignment.final", "assignment_id": assignment_id,

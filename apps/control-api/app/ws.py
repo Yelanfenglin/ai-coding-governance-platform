@@ -226,7 +226,10 @@ async def device_socket(ws: WebSocket) -> None:
                 except (ValueError, TypeError):
                     result = {"ok": False, "code": 4400, "detail": "malformed cancel_ack"}
                 if result.get("ok"):
-                    await send({"type": "cancel_ack", **result})
+                    # daemon 按 assignment_id resolve future，缺了它会一直等到超时。
+                    await send({"type": "cancel_ack",
+                                "assignment_id": str(message.get("assignment_id") or ""),
+                                **result})
                 else:
                     await send(
                         {"type": "error", "code": result.get("code"),

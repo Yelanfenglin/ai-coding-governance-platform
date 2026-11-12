@@ -159,6 +159,34 @@ async def test_flush_outbox_resends_and_clears(tmp_path: Path) -> None:
     assert client.journal.pending_events("a-1") == []
 
 
+async def test_cancel_switches_final_to_cancel_ack(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+    replies = {
+        "claim": {"type": "claim_ack", "assignment_id": "a-1"},
+        "ack": {"type": "ack_ack", "assignment_id": "a-1", "ticket_sequences": [1]},
+        "cancel_ack": {"type": "cancel_ack", "assignment_id": "a-1", "ok": True},
+    }
+
+    async def fake_request(_ws, payload, _key):
+        ws.sent.append(payload)
+        return replies[payload["type"]]
+
+    async def runner(_args, *, cancel_event=None, event_sink=None, **_kwargs):
+        cancel_event.set()  # 模拟执行中收到 cancel.request
+        event_sink({"step": "partial"})
+        return 130
+
+    client._request = fake_request  # type: ignore[method-assign]
+    client._runner = runner
+
+    await client._handle_offer(ws, {"assignment_id": "a-1", "lease_epoch": 1, "prompt": "p"})
+
+    types = [p["type"] for p in ws.sent]
+    assert "cancel_ack" in types
+    assert "assignment.final" not in types
+    assert client.journal.load("a-1")["state"] == "cancelled"
+
+
 async def test_handshake_rejects_non_challenge(tmp_path: Path) -> None:
     client, ws = _client(tmp_path)
     ws.frames = [{"type": "hello_ack"}]
