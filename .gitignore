@@ -10,6 +10,9 @@ apps/agent/*.log
 runtime-check/
 apps/api-next/.venv/
 apps/agent-runtime/.venv/
+apps/control-api/.venv/
+apps/control-api/.pytest_cache/
+apps/control-api/.ruff_cache/
 apps/web-next/test-results/
 apps/web-next/playwright-report/
 __pycache__/

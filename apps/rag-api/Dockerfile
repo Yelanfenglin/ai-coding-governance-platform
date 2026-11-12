@@ -15,7 +15,10 @@ RUN pip install --no-cache-dir ".[observability]"
 
 EXPOSE 8080
 
+# /api/rag/health 走 require_api_key；配置 RAG_API_KEY 后探测必须携带同一把 key，
+# 否则健康检查恒为 401，容器永远 unhealthy、依赖链永远起不来。
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD python -c "import json,sys,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:8080/api/rag/health',timeout=3)); sys.exit(0 if d.get('ready') else 1)"
+    CMD python -c "import json,os,sys,urllib.request; key=os.environ.get('RAG_API_KEY',''); req=urllib.request.Request('http://127.0.0.1:8080/api/rag/health',headers={'X-API-Key':key} if key else {}); d=json.load(urllib.request.urlopen(req,timeout=3)); sys.exit(0 if d.get('ready') else 1)"
 
-CMD ["uvicorn", "app.main:application", "--host", "0.0.0.0", "--port", "8080"]
+# app.main 暴露的是 app = create_app()；不存在 application 这个属性。
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]

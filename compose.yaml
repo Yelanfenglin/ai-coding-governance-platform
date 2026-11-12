@@ -45,6 +45,8 @@ services:
       RAG_EMBEDDING_MODEL: ${RAG_EMBEDDING_MODEL:-text-embedding-v3}
       RAG_EMBEDDING_DIMENSION: ${RAG_EMBEDDING_DIMENSION:-1024}
       RAG_DASHSCOPE_BASE_URL: ${RAG_DASHSCOPE_BASE_URL:-https://dashscope.aliyuncs.com}
+      # 统一由根 .env 提供，服务端、健康检查、调用方三处用同一把 key。
+      RAG_API_KEY: ${RAG_API_KEY:-}
     command:
       - sh
       - -c
@@ -54,6 +56,16 @@ services:
         condition: service_healthy
     ports:
       - "127.0.0.1:8080:8080"
+    healthcheck:
+      # /api/rag/health 受 require_api_key 保护；带 key 探测，避免配置 key 后恒 401。
+      test:
+        - CMD-SHELL
+        - >-
+          python -c "import json,os,sys,urllib.request; key=os.environ.get('RAG_API_KEY',''); req=urllib.request.Request('http://127.0.0.1:8080/api/rag/health',headers={'X-API-Key':key} if key else {}); d=json.load(urllib.request.urlopen(req,timeout=3)); sys.exit(0 if d.get('ready') else 1)"
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
     networks:
       - default
       - rag-milvus
@@ -64,7 +76,10 @@ services:
     environment:
       AGENT_WORKSPACE: /workspace
       AGENT_ALLOWED_HOSTS: agent-runtime,host.docker.internal
-      RAG_API_BASE_URL: http://rag-api:8080
+      # 代码读取 RAG_API_URL（不是 RAG_API_BASE_URL），且值必须含 /api/rag 前缀。
+      # 读取点在 app/cli.py 的 --rag-url；当前 agent-web 工作台不消费此变量。
+      RAG_API_URL: http://rag-api:8080/api/rag
+      RAG_API_KEY: ${RAG_API_KEY:-}
       MONITORING_LOG_PATH: /workspace/logs/agent-runtime.jsonl
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.deepseek.com}
       OPENAI_API_KEY: ${DEEPSEEK_API_KEY:-sk-local-demo-placeholder}
@@ -72,9 +87,20 @@ services:
     volumes:
       - agent-workspace:/workspace
     depends_on:
-      - rag-api
+      rag-api:
+        condition: service_healthy
     ports:
       - "127.0.0.1:8081:8081"
+    healthcheck:
+      # 必须解析 ready 字段：HTTP 200 但 ready=false 不算就绪。
+      test:
+        - CMD-SHELL
+        - >-
+          python -c "import json,sys,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:8081/api/agent/health',timeout=3)); sys.exit(0 if d.get('ready') else 1)"
+      interval: 30s
+      timeout: 5s
+      start_period: 25s
+      retries: 3
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
