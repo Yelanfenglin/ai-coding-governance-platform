@@ -71,17 +71,22 @@ async def append_ticket_event(
     event_type: str,
     payload: dict[str, object],
     source_event_id: str | None = None,
+    source_sequence: int | None = None,
     assignment_id: UUID | None = None,
     content_class: str = "internal",
 ) -> int:
-    """分配序号并写事件；ticket_events 有 FORCE RLS，调用前必须 set_tenant_context。"""
+    """分配服务端序号并写事件；ticket_events 有 FORCE RLS，调用前必须 set_tenant_context。
+
+    `source_sequence` 是 daemon 侧序号，只用于缺口检测；服务端 `ticket_sequence`
+    始终由 event_stream_cursors 在同一事务内分配，两者互不替代。
+    """
     sequence = await allocate_ticket_sequence(session, ticket_id)
     await session.execute(
         text(
             "insert into control.ticket_events "
-            "(team_id, ticket_id, assignment_id, source_event_id, ticket_sequence, "
-            " type, payload, content_class, emitted_at) "
-            "values (:team, :ticket, :assignment, :source, :seq, "
+            "(team_id, ticket_id, assignment_id, source_event_id, source_sequence, "
+            " ticket_sequence, type, payload, content_class, emitted_at) "
+            "values (:team, :ticket, :assignment, :source, :source_seq, :seq, "
             "        :type, cast(:payload as jsonb), :content, now())"
         ),
         {
@@ -89,6 +94,7 @@ async def append_ticket_event(
             "ticket": str(ticket_id),
             "assignment": str(assignment_id) if assignment_id else None,
             "source": source_event_id,
+            "source_seq": source_sequence,
             "seq": sequence,
             "type": event_type,
             "payload": json.dumps(payload, ensure_ascii=False),

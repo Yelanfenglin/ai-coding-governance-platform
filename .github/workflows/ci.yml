@@ -91,6 +91,14 @@ jobs:
         env:
           PGPASSWORD: ci
         run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/verify_schema_0002.sql
+      - name: Apply 0003 grant fixes
+        env:
+          PGPASSWORD: ci
+        run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/schema-0003-grants.sql
+      - name: Assert assignment_leases grants
+        env:
+          PGPASSWORD: ci
+        run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/verify_schema_0003.sql
       - name: Assert T1-T3 tenant isolation with the real app role
         env:
           PGPASSWORD: ci

@@ -39,6 +39,8 @@ python -m app.run
   否则重放 0001 会得到漂移后的 schema、0002 变成空操作。
 - `0002_pairing_codes`：纯增量，执行 `infra/control/schema-0002-pairing.sql`，
   补 `control.pairing_codes`，并修复 0001 漏掉的 `device_credentials` 授权。
+- `0003_assignment_lease_grants`：纯增量，补 `control_api` 对 `assignment_leases`
+  的读写授权（claim 写 execution lease 需要；0001 只授权给了 dispatcher）。
 - 容器里由 compose 把 `infra/control` 只读挂载到 `/srv/infra/control`；0002 优先复用
   `CONTROL_SCHEMA_SQL` 同目录，找不到再按仓库路径推导（容器内没有仓库路径）。
 
@@ -199,10 +201,29 @@ python -m app.run
   PYTHONPATH=output/wsdeps python scripts/verify_d5_ws.py
   ```
 
+## 派工 / claim / ack（D5-3）
+
+- `POST /api/v1/teams/{team_id}/tickets/{ticket_id}/dispatch`（`admin`）：
+  先过 §3.4 门禁（不通过 → **409 `dispatch_blocked`** + reason），再校验 Prompt 未
+  `purged`、`workspace_binding` 属于该 device + project。同一 ticket 已有活跃 assignment
+  时直接复用（**200 `reused=true`**，不新建 attempt、不递增 epoch）。
+  新建路径在同一事务写 `domain_event` → `assignment(OFFERED)` → `dispatch_command(offer)`
+  → ticket 置 `DISPATCHING` → `ticket.dispatched` 事件。
+- WSS `claim`：CAS（`state='OFFERED' AND lease_epoch=:epoch`）。重复 claim 返回
+  `claim_ack(already=true)`，**不新建 execution lease**；旧 epoch → error **409**；
+  claim 同样要过门禁（**4409**）。
+- WSS `ack`：command 置 acked，daemon 事件按服务端 `ticket_sequence` 落库；
+  `source_sequence` 只用于缺口检测，不替代服务端序号。
+- 重连补偿：`hello_ack` 之后按 device 重发未过期的 pending/sent offer（同一
+  `command_key`，daemon 自行去重）。
+- 可复现负测：`PYTHONPATH=output/wsdeps python scripts/verify_d5_dispatch.py`
+  （临时开闸 → dispatch/重复 dispatch/补偿 offer/旧 epoch/claim/重复 claim/ack 序号 →
+  关闸 409 → 恢复）。
+
 ## 仍需后续补的
 
 - `control_api_app` 的占位密码、Prompt 占位密钥都不能用于生产。
 - `decrypt_prompt` 已实现但尚无调用方，D6 派工时由 dispatcher 使用。
-- D5-3：offer / claim / ack + 双序号；入口调 `assert_dispatch_allowed`，重复 offer 返回旧 claim。
+- D5-4：取消（cancel）命令、assignment 失败/重排（attempt_no+1 且 lease_epoch+1）、对账。
 - D6：本机 daemon 的 managed 模式（fsync journal → claim → run_once + 对账），
   `decrypt_prompt` 随 offer 下发。

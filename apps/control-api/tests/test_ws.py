@@ -24,6 +24,9 @@ class _Result:
     def first(self) -> object:
         return self._row
 
+    def all(self) -> list[object]:
+        return []
+
 
 class _Session:
     def __init__(self, device: object = None, grant: object = None,
@@ -102,7 +105,7 @@ def test_hello_ack_carries_generation_and_capabilities(monkeypatch) -> None:
             assert ack["device_id"] == device_id
             assert ack["deployment_generation"] == 7
             assert ack["incarnation_id"] == str(incarnation)
-            assert ack["capabilities"] == ["heartbeat"]
+            assert {"heartbeat", "offer", "claim", "ack"} <= set(ack["capabilities"])
             assert registry.is_online(device_id)
 
 

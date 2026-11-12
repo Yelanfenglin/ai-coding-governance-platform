@@ -12,6 +12,7 @@ from .routes.auth import router as auth_router
 from .routes.conversations import router as conversations_router
 from .routes.devices import pair_router as devices_pair_router
 from .routes.devices import router as devices_router
+from .routes.dispatch import router as dispatch_router
 from .routes.projects import router as projects_router
 from .routes.teams import router as teams_router
 from .routes.tickets import item_router as tickets_item_router
@@ -34,6 +35,7 @@ app.include_router(projects_router)
 app.include_router(conversations_router)
 app.include_router(devices_router)
 app.include_router(devices_pair_router)
+app.include_router(dispatch_router)
 app.include_router(tickets_list_router)
 app.include_router(tickets_item_router)
 app.include_router(ws_router)

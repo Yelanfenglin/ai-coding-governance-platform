@@ -1,0 +1,213 @@
+"""派工/claim/ack 的服务端语义（D5-3）。
+
+三条容易踩的约束：
+1. assignments 有 FORCE RLS，WSS 会话必须先由 device_team_grants 反查 team_id，
+   再 set_config('app.team_id', ...)，否则查询恒 0 行；
+2. claim 是 CAS（state='OFFERED' AND lease_epoch=:epoch），正常 claim 不改 epoch；
+3. 重复 claim 直接回当前状态，不新建 execution lease、不追加重复事件。
+"""
+
+from __future__ import annotations
+
+from uuid import UUID
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from .dispatch_gate import evaluate_dispatch_gate
+from .events import append_ticket_event, ensure_stream_cursor
+
+ACTIVE_STATES = ("OFFERED", "CLAIMED", "RUNNING", "INTERRUPTED", "RECONCILING")
+CLAIMED_STATES = ("CLAIMED", "RUNNING")
+
+
+async def team_for_device(session: AsyncSession, device_id: UUID | str) -> UUID | None:
+    row = (
+        await session.execute(
+            text(
+                "select team_id from control.device_team_grants "
+                "where device_id = :d and status = 'active' "
+                "order by granted_at limit 1"
+            ),
+            {"d": str(device_id)},
+        )
+    ).first()
+    return row[0] if row else None
+
+
+async def bind_team(session: AsyncSession, team_id: UUID | str) -> None:
+    await session.execute(
+        text("select set_config('app.team_id', :v, true)"), {"v": str(team_id)}
+    )
+
+
+async def claim_assignment(
+    session: AsyncSession, *, device_id: UUID | str, assignment_id: UUID | str, lease_epoch: int
+) -> dict[str, object]:
+    team_id = await team_for_device(session, device_id)
+    if team_id is None:
+        return {"ok": False, "code": 4403, "detail": "device has no active team grant"}
+    await bind_team(session, team_id)
+
+    # §3.4：offer 和 claim 每次都要过同一道恢复门禁，不能只在派工入口检查。
+    gate = await evaluate_dispatch_gate(session)
+    if not gate.allowed:
+        return {"ok": False, "code": 4409,
+                "detail": f"dispatch gate closed: {gate.reason}"}
+
+    row = (
+        await session.execute(
+            text(
+                "select ticket_id, state, lease_epoch, attempt_no "
+                "from control.assignments "
+                "where id = :a and team_id = :t and device_id = :d"
+            ),
+            {"a": str(assignment_id), "t": str(team_id), "d": str(device_id)},
+        )
+    ).first()
+    if row is None:
+        return {"ok": False, "code": 4403, "detail": "assignment not found for this device"}
+
+    ticket_id, state, epoch, attempt_no = row[0], str(row[1]), int(row[2]), int(row[3])
+    if state in CLAIMED_STATES:
+        # 重复 claim：直接回当前 claim，不新建 lease、不递增 epoch。
+        return {
+            "ok": True, "already": True, "assignment_id": str(assignment_id),
+            "ticket_id": str(ticket_id), "lease_epoch": epoch, "state": state,
+        }
+    if state != "OFFERED":
+        return {"ok": False, "code": 409, "detail": f"assignment is {state}, not OFFERED"}
+    if epoch != int(lease_epoch):
+        return {"ok": False, "code": 409, "detail": "stale lease epoch"}
+
+    changed = (
+        await session.execute(
+            text(
+                "update control.assignments set state = 'CLAIMED', claimed_at = now() "
+                "where id = :a and team_id = :t and device_id = :d "
+                "  and state = 'OFFERED' and lease_epoch = :e returning id"
+            ),
+            {"a": str(assignment_id), "t": str(team_id), "d": str(device_id), "e": epoch},
+        )
+    ).first()
+    if changed is None:
+        return {"ok": False, "code": 409, "detail": "claim lost the race"}
+
+    await session.execute(
+        text(
+            "insert into control.assignment_leases "
+            "(assignment_id, lease_kind, owner, lease_epoch, expires_at) "
+            "values (:a, 'execution', :o, :e, now() + interval '1 hour') "
+            "on conflict (assignment_id, lease_kind) do update "
+            "set owner = excluded.owner, lease_epoch = excluded.lease_epoch, "
+            "    expires_at = excluded.expires_at, updated_at = now()"
+        ),
+        {"a": str(assignment_id), "o": str(device_id), "e": epoch},
+    )
+    await session.execute(
+        text(
+            "update control.dispatch_commands set state = 'acked', ack_at = now() "
+            "where assignment_id = :a and kind = 'offer' and state in ('pending', 'sent')"
+        ),
+        {"a": str(assignment_id)},
+    )
+    await ensure_stream_cursor(session, ticket_id)
+    sequence = await append_ticket_event(
+        session,
+        team_id=team_id,
+        ticket_id=ticket_id,
+        event_type="ticket.assignment_claimed",
+        payload={"assignment_id": str(assignment_id), "attempt_no": attempt_no,
+                 "lease_epoch": epoch},
+        assignment_id=assignment_id,
+    )
+    await session.commit()
+    return {
+        "ok": True, "already": False, "assignment_id": str(assignment_id),
+        "ticket_id": str(ticket_id), "lease_epoch": epoch, "ticket_sequence": sequence,
+    }
+
+
+async def ack_events(
+    session: AsyncSession, *, device_id: UUID | str, assignment_id: UUID | str,
+    events: list[dict[str, object]],
+) -> dict[str, object]:
+    team_id = await team_for_device(session, device_id)
+    if team_id is None:
+        return {"ok": False, "code": 4403, "detail": "device has no active team grant"}
+    await bind_team(session, team_id)
+    row = (
+        await session.execute(
+            text(
+                "select ticket_id from control.assignments "
+                "where id = :a and team_id = :t and device_id = :d"
+            ),
+            {"a": str(assignment_id), "t": str(team_id), "d": str(device_id)},
+        )
+    ).first()
+    if row is None:
+        return {"ok": False, "code": 4403, "detail": "assignment not found for this device"}
+    ticket_id = row[0]
+
+    await session.execute(
+        text(
+            "update control.dispatch_commands set state = 'acked', ack_at = now() "
+            "where assignment_id = :a and state in ('pending', 'sent')"
+        ),
+        {"a": str(assignment_id)},
+    )
+    await ensure_stream_cursor(session, ticket_id)
+    sequences: list[int] = []
+    for event in events:
+        sequences.append(
+            await append_ticket_event(
+                session,
+                team_id=team_id,
+                ticket_id=ticket_id,
+                event_type=str(event.get("type") or "ticket.daemon_event"),
+                payload=dict(event.get("payload") or {}),
+                source_event_id=str(event["event_id"]) if event.get("event_id") else None,
+                source_sequence=int(event["sequence"]) if event.get("sequence") is not None else None,
+                assignment_id=assignment_id,
+            )
+        )
+    await session.commit()
+    return {"ok": True, "ticket_sequences": sequences}
+
+
+async def pending_offers(session: AsyncSession, *, device_id: UUID | str) -> list[dict[str, object]]:
+    """重连补偿：按 device 扫未过期的 offer，按原 command_key 重发，daemon 自行去重。"""
+    team_id = await team_for_device(session, device_id)
+    if team_id is None:
+        return []
+    await bind_team(session, team_id)
+    rows = (
+        await session.execute(
+            text(
+                "select c.assignment_id, c.command_key, c.expires_at, "
+                "       a.ticket_id, a.project_id, a.workspace_binding_id, "
+                "       a.lease_epoch, a.attempt_no "
+                "from control.dispatch_commands c "
+                "join control.assignments a on a.id = c.assignment_id "
+                "where c.device_id = :d and c.team_id = :t and c.kind = 'offer' "
+                "  and c.state in ('pending', 'sent') and c.expires_at > now() "
+                "  and a.state = 'OFFERED' "
+                "order by c.created_at"
+            ),
+            {"d": str(device_id), "t": str(team_id)},
+        )
+    ).all()
+    return [
+        {
+            "type": "offer",
+            "assignment_id": str(r[0]),
+            "command_key": r[1],
+            "expires_at": r[2].isoformat() if hasattr(r[2], "isoformat") else str(r[2]),
+            "ticket_id": str(r[3]),
+            "project_id": str(r[4]),
+            "workspace_binding_id": str(r[5]),
+            "lease_epoch": int(r[6]),
+            "attempt_no": int(r[7]),
+        }
+        for r in rows
+    ]

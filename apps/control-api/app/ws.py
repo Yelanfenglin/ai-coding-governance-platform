@@ -20,6 +20,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from sqlalchemy import text
 
 from .db import SessionLocal, set_app_role
+from .dispatch_service import ack_events, claim_assignment, pending_offers
 from .pop import (
     CONNECT_TIMEOUT_SECONDS,
     NONCE_TTL_SECONDS,
@@ -132,9 +133,15 @@ async def device_socket(ws: WebSocket) -> None:
                 "incarnation_id": str(meta[1]) if meta else None,
                 "dispatch_enabled": bool(meta[2]) if meta else None,
                 "heartbeat_interval": HEARTBEAT_INTERVAL_SECONDS,
-                "capabilities": ["heartbeat"],
+                "capabilities": ["heartbeat", "offer", "claim", "ack"],
             }
         )
+
+        # 重连补偿：按 device 重发未过期的 offer（同一 command_key，daemon 去重）。
+        async with SessionLocal() as session:
+            await set_app_role(session)
+            for offer in await pending_offers(session, device_id=device_id):
+                await ws.send_json(offer)
 
         while True:
             try:
@@ -151,6 +158,47 @@ async def device_socket(ws: WebSocket) -> None:
                 await ws.send_json(
                     {"type": "heartbeat_ack", "server_time": datetime.now(UTC).isoformat()}
                 )
+            elif kind == "claim":
+                try:
+                    async with SessionLocal() as session:
+                        await set_app_role(session)
+                        result = await claim_assignment(
+                            session,
+                            device_id=device_id,
+                            assignment_id=str(message.get("assignment_id") or ""),
+                            lease_epoch=int(message.get("lease_epoch") or 0),
+                        )
+                except (ValueError, TypeError):
+                    result = {"ok": False, "code": 4400, "detail": "malformed claim"}
+                if result.get("ok"):
+                    await ws.send_json({"type": "claim_ack", **result})
+                else:
+                    await ws.send_json(
+                        {"type": "error", "code": result.get("code"),
+                         "detail": result.get("detail")}
+                    )
+            elif kind == "ack":
+                events = message.get("events")
+                try:
+                    async with SessionLocal() as session:
+                        await set_app_role(session)
+                        result = await ack_events(
+                            session,
+                            device_id=device_id,
+                            assignment_id=str(message.get("assignment_id") or ""),
+                            events=events if isinstance(events, list) else [],
+                        )
+                except (ValueError, TypeError):
+                    result = {"ok": False, "code": 4400, "detail": "malformed ack"}
+                if result.get("ok"):
+                    await ws.send_json(
+                        {"type": "ack_ack", "ticket_sequences": result["ticket_sequences"]}
+                    )
+                else:
+                    await ws.send_json(
+                        {"type": "error", "code": result.get("code"),
+                         "detail": result.get("detail")}
+                    )
             elif kind == "hello":
                 # 同一连接的 challenge 已消费，重复 hello 必须拒绝。
                 await _close(ws, CLOSE_AUTH, "server nonce already consumed")
