@@ -59,14 +59,16 @@ async def execute_offer(
     cancel_event: Any = None,
     event_sink: Callable[[object], None] | None = None,
     result_sink: Callable[[dict, int], None] | None = None,
+    already_recorded: bool = False,
 ) -> dict[str, Any]:
     """执行一个已 claim 的 offer。
 
-    `record_offer` 的 fsync 必须已经发生；重复 offer 直接返回 duplicate，
-    不二次启动执行（这是「崩溃不重复执行」的第一道闸）。
+    `record_offer` 的 fsync 必须在 claim 之前发生；ws_client 已经记录过时传
+    `already_recorded=True`，否则这里会把它误判成重复 offer 而不执行。
+    未记录且已存在记录时返回 duplicate，不二次启动执行。
     """
     assignment_id = str(offer["assignment_id"])
-    if not journal.record_offer(offer):
+    if not already_recorded and not journal.record_offer(offer):
         return {"status": "duplicate", "assignment_id": assignment_id}
 
     journal.mark(assignment_id, "running")

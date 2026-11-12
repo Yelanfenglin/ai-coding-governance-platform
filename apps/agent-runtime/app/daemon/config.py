@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import os
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,7 +15,6 @@ from pathlib import Path
 REQUIRED = (
     "AGENT_DAEMON_WS_URL",
     "AGENT_DAEMON_DEVICE_ID",
-    "AGENT_DAEMON_PRIVATE_KEY",
     "AGENT_DAEMON_JOURNAL_DIR",
 )
 
@@ -47,6 +47,33 @@ def _decode_private_key(raw: str) -> bytes:
     return key
 
 
+def load_private_key_file(path: Path) -> bytes:
+    """从文件读私钥；POSIX 上拒绝 group/world 可读的文件。
+
+    Windows 的 chmod 语义不可靠，不做权限断言，但同样不把内容写进日志。
+    """
+    raw = Path(path).read_text(encoding="utf-8").strip()
+    if os.name == "posix":
+        mode = stat.S_IMODE(Path(path).stat().st_mode)
+        if mode & 0o077:
+            raise DaemonConfigError(
+                f"device key file must be 600 (got {oct(mode)}): {path}"
+            )
+    return _decode_private_key(raw)
+
+
+def _resolve_private_key(source: Mapping[str, str]) -> bytes:
+    inline = source.get("AGENT_DAEMON_PRIVATE_KEY")
+    if inline:
+        return _decode_private_key(inline)
+    key_path = source.get("CONTROL_DEVICE_KEY_PATH") or source.get("AGENT_DAEMON_KEY_PATH")
+    if not key_path:
+        raise DaemonConfigError(
+            "missing device key: set AGENT_DAEMON_PRIVATE_KEY or CONTROL_DEVICE_KEY_PATH"
+        )
+    return load_private_key_file(Path(key_path))
+
+
 def load_config(env: Mapping[str, str] | None = None) -> DaemonConfig:
     source = os.environ if env is None else env
     missing = [name for name in REQUIRED if not source.get(name)]
@@ -55,7 +82,7 @@ def load_config(env: Mapping[str, str] | None = None) -> DaemonConfig:
     return DaemonConfig(
         ws_url=source["AGENT_DAEMON_WS_URL"],
         device_id=source["AGENT_DAEMON_DEVICE_ID"],
-        private_key=_decode_private_key(source["AGENT_DAEMON_PRIVATE_KEY"]),
+        private_key=_resolve_private_key(source),
         journal_dir=Path(source["AGENT_DAEMON_JOURNAL_DIR"]),
         workspace=Path(source.get("AGENT_DAEMON_WORKSPACE", ".")),
         model=source.get("OPENAI_MODEL", "deepseek-flash"),

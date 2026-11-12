@@ -97,7 +97,11 @@ class Journal:
 
     # -- outbox ---------------------------------------------------------
     def enqueue_event(self, assignment_id: str, event: dict[str, Any]) -> Path:
-        sequence = int(event["source_sequence"])
+        # 线上帧用 sequence，journal 内部按 source_sequence 命名，两者都接受。
+        raw = event.get("source_sequence", event.get("sequence"))
+        if raw is None:
+            raise KeyError("event requires source_sequence or sequence")
+        sequence = int(raw)
         path = self.outbox_dir / assignment_id / f"{sequence:08d}.json"
         _atomic_write(path, event)
         return path

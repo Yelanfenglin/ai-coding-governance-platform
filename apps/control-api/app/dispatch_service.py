@@ -506,6 +506,77 @@ async def cancel_ack(
     return {"ok": True, "ticket_id": str(ticket_id), "ticket_sequence": sequence}
 
 
+async def finalize_assignment(
+    session: AsyncSession, *, device_id: UUID | str, assignment_id: UUID | str,
+    lease_epoch: int, succeeded: bool, summary: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """daemon 执行结束：assignment → FINISHED/FAILED，ticket → COMPLETED/FAILED。
+
+    只接受当前活跃 attempt + 匹配 epoch；旧 attempt 的 final 必须被拒。
+    """
+    team_id = await team_for_device(session, device_id)
+    if team_id is None:
+        return {"ok": False, "code": 4403, "detail": "device has no active team grant"}
+    await bind_team(session, team_id)
+    row = (
+        await session.execute(
+            text(
+                "select ticket_id, state, lease_epoch from control.assignments "
+                "where id = :a and team_id = :t and device_id = :d and lease_epoch = :e "
+                "  and state in ('CLAIMED', 'RUNNING')"
+            ),
+            {"a": str(assignment_id), "t": str(team_id), "d": str(device_id),
+             "e": int(lease_epoch)},
+        )
+    ).first()
+    if row is None:
+        return {"ok": False, "code": 409,
+                "detail": "stale lease epoch or assignment is not active"}
+    ticket_id = row[0]
+
+    next_assignment = "FINISHED" if succeeded else "FAILED"
+    next_ticket = "COMPLETED" if succeeded else "FAILED"
+    changed = (
+        await session.execute(
+            text(
+                "update control.assignments set state = :s, finished_at = now() "
+                "where id = :a and state in ('CLAIMED', 'RUNNING') returning id"
+            ),
+            {"s": next_assignment, "a": str(assignment_id)},
+        )
+    ).first()
+    if changed is None:
+        return {"ok": False, "code": 409, "detail": "assignment state changed concurrently"}
+
+    await session.execute(
+        text(
+            "update control.tickets set status = :s, updated_at = now() "
+            "where id = :id and team_id = :t"
+        ),
+        {"s": next_ticket, "id": str(ticket_id), "t": str(team_id)},
+    )
+    await session.execute(
+        text(
+            "update control.dispatch_commands set state = 'acked', ack_at = now() "
+            "where assignment_id = :a and state in ('pending', 'sent')"
+        ),
+        {"a": str(assignment_id)},
+    )
+    await ensure_stream_cursor(session, ticket_id)
+    sequence = await append_ticket_event(
+        session,
+        team_id=team_id,
+        ticket_id=ticket_id,
+        event_type="ticket.completed" if succeeded else "ticket.failed",
+        payload={"assignment_id": str(assignment_id), "lease_epoch": int(lease_epoch),
+                 "summary": summary or {}},
+        assignment_id=assignment_id,
+    )
+    await session.commit()
+    return {"ok": True, "ticket_id": str(ticket_id), "status": next_ticket,
+            "ticket_sequence": sequence}
+
+
 async def pending_offers(session: AsyncSession, *, device_id: UUID | str) -> list[dict[str, object]]:
     """重连补偿：按 device 扫未过期的 offer，按原 command_key 重发，daemon 自行去重。"""
     team_id = await team_for_device(session, device_id)

@@ -261,6 +261,13 @@ python -m app.run
   journal 先 fsync 再允许 claim、只落 prompt_hash（白名单字段，绝不写明文）；
   executor 复用 `cli.build_parser` + `cli.run_once`，不重写执行循环；
   重复 offer 由 journal 幂等挡掉。11 个本地单测。
-- D6 第二步：`ws_client`（challenge/PoP → claim → 事件 ack → cancel）、
-  `decrypt_prompt` 随 offer 下发、一条端到端
-  （pair → dispatch → offer → claim → run_once → event → ack → final）。
+- **D6 第二步已落地**：`apps/agent-runtime/app/daemon/ws_client.py`。
+  状态机 `connect → challenge → hello(PoP) → hello_ack → heartbeat → 收帧循环`；
+  offer 严格按 `record_offer(fsync) → claim → execute → 事件 ack → assignment.final`；
+  收帧循环只做分发（执行放独立 task，否则执行期间收不到 `cancel.request`）；
+  重连按 outbox 顺序重发未 ack 事件。
+  control-api 侧新增 `assignment.final` 帧与 `finalize_assignment`
+  （assignment → FINISHED/FAILED、ticket → COMPLETED/FAILED）。
+- 端到端：`PYTHONPATH=apps/agent-runtime python scripts/verify_d6_e2e.py`（注入式
+  fake runner，不碰真实模型；验证 offer→claim→事件→ack→final 与 outbox 清空）。
+- 剩余：`decrypt_prompt` 随 offer 下发；cancel 目前靠重连补发，还没有在线主动推送。

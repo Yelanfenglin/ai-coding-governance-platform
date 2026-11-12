@@ -1,0 +1,166 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import secrets
+import uuid
+from pathlib import Path
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from app.daemon.config import DaemonConfig
+from app.daemon.journal import Journal
+from app.daemon.ws_client import DeviceClient, _b64url, _b64url_decode
+
+
+class FakeSocket:
+    def __init__(self, frames: list[dict] | None = None) -> None:
+        self.frames = list(frames or [])
+        self.sent: list[dict] = []
+
+    async def recv(self) -> str:
+        return json.dumps(self.frames.pop(0))
+
+    async def send(self, raw: str) -> None:
+        self.sent.append(json.loads(raw))
+
+    def __aiter__(self) -> FakeSocket:
+        return self
+
+    async def __anext__(self) -> str:
+        if not self.frames:
+            raise StopAsyncIteration
+        return json.dumps(self.frames.pop(0))
+
+    async def __aenter__(self) -> FakeSocket:
+        return self
+
+    async def __aexit__(self, *_args: object) -> None:
+        return None
+
+
+def _client(tmp_path: Path) -> tuple[DeviceClient, FakeSocket]:
+    private = Ed25519PrivateKey.generate()
+    config = DaemonConfig(
+        ws_url="ws://test.invalid/ws/devices",
+        device_id=str(uuid.uuid4()),
+        private_key=private.private_bytes_raw(),
+        journal_dir=tmp_path,
+        workspace=tmp_path,
+    )
+    client = DeviceClient(
+        config,
+        Journal(tmp_path),
+        runner=lambda *a, **k: None,  # 被每个用例覆盖
+        args_factory=lambda offer: argparse.Namespace(question=offer.get("prompt", "")),
+    )
+    return client, FakeSocket()
+
+
+async def test_handshake_signs_fixed_length_payload(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+    server_nonce = _b64url(secrets.token_bytes(32))
+    ws.frames = [
+        {"type": "challenge", "server_nonce": server_nonce, "expires_in": 10},
+        {"type": "hello_ack", "device_id": client.config.device_id, "heartbeat_interval": 20},
+    ]
+    ack = await client._handshake(ws)
+    assert ack["type"] == "hello_ack"
+
+    hello = ws.sent[0]
+    assert hello["type"] == "hello" and hello["device_id"] == client.config.device_id
+    payload = (
+        _b64url_decode(server_nonce)
+        + _b64url_decode(hello["client_nonce"])
+        + uuid.UUID(client.config.device_id).bytes
+    )
+    public = Ed25519PrivateKey.from_private_bytes(client.config.private_key).public_key()
+    public.verify(_b64url_decode(hello["signature"]), payload)  # 不抛异常即通过
+
+
+async def test_handle_offer_runs_claim_execute_ack_final(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+    replies = {
+        "claim": {"type": "claim_ack", "assignment_id": "a-1", "already": False},
+        "ack": {"type": "ack_ack", "assignment_id": "a-1", "ticket_sequences": [1, 2]},
+        "assignment.final": {"type": "final_ack", "assignment_id": "a-1",
+                             "status": "COMPLETED"},
+    }
+
+    async def fake_request(_ws, payload, _key):
+        ws.sent.append(payload)
+        return replies[payload["type"]]
+
+    async def runner(_args, *, event_sink=None, **_kwargs):
+        event_sink({"step": 1})
+        event_sink({"step": 2})
+        return 0
+
+    client._request = fake_request  # type: ignore[method-assign]
+    client._runner = runner
+
+    await client._handle_offer(ws, {"assignment_id": "a-1", "lease_epoch": 1, "prompt": "p"})
+
+    assert [p["type"] for p in ws.sent] == ["claim", "ack", "assignment.final"]
+    assert ws.sent[1]["events"][0]["sequence"] == 1
+    record = client.journal.load("a-1")
+    assert record["state"] == "finished" and record["exit_code"] == 0
+    # 服务端 ack 后 outbox 必须清空
+    assert client.journal.pending_events("a-1") == []
+
+
+async def test_duplicate_offer_does_not_skip_claim_but_records_once(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+    sent: list[dict] = []
+
+    async def fake_request(_ws, payload, _key):
+        sent.append(payload)
+        if payload["type"] == "claim":
+            return {"type": "claim_ack", "assignment_id": "a-1", "already": True}
+        return {"type": "final_ack", "assignment_id": "a-1"}
+
+    async def runner(_args, **_kwargs):
+        return 0
+
+    client._request = fake_request  # type: ignore[method-assign]
+    client._runner = runner
+    offer = {"assignment_id": "a-1", "lease_epoch": 1, "prompt": "p"}
+
+    await client._handle_offer(ws, offer)
+    await client._handle_offer(ws, offer)
+    # 两次都会 claim（拿回旧 claim），但 journal 只有一条记录
+    assert [p["type"] for p in sent].count("claim") == 2
+    assert len(list((tmp_path / "assignments").glob("*.json"))) == 1
+
+
+async def test_cancel_request_sets_event(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+    ws.frames = [{"type": "cancel.request", "assignment_id": "a-1"}]
+    event = asyncio.Event()
+    client._cancel_events["a-1"] = event
+    await client._receive_loop(ws)
+    assert event.is_set()
+
+
+async def test_flush_outbox_resends_and_clears(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+    client.journal.record_offer({"assignment_id": "a-1", "lease_epoch": 1})
+    client.journal.enqueue_event("a-1", {"event_id": "e1", "sequence": 1, "type": "x"})
+
+    async def fake_request(_ws, payload, _key):
+        ws.sent.append(payload)
+        return {"type": "ack_ack", "assignment_id": "a-1", "ticket_sequences": [1]}
+
+    client._request = fake_request  # type: ignore[method-assign]
+    await client._flush_outbox(ws)
+    assert ws.sent[0]["type"] == "ack"
+    assert client.journal.pending_events("a-1") == []
+
+
+async def test_handshake_rejects_non_challenge(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+    ws.frames = [{"type": "hello_ack"}]
+    with pytest.raises(RuntimeError):
+        await client._handshake(ws)
