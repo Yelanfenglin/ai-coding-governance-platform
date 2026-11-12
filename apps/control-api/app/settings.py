@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     # 30 天绝对上限；到期强制 purged，并取消仍未派工的工单。
     prompt_delivery_retention_days: int = 7
     prompt_absolute_retention_days: int = 30
+    # 设备配对码 TTL（分钟）。码只存 sha256，一次性消费。
+    pairing_code_ttl_minutes: int = 10
 
 
 settings = Settings()

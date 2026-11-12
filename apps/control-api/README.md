@@ -35,9 +35,12 @@ python -m app.run
 
 ## 迁移
 
-`alembic/versions/0001_a0a_control.py` 执行 `infra/control/schema-a0a.sql`（DDL 唯一来源）；
-可用 `CONTROL_SCHEMA_SQL` 覆盖路径。容器里由 compose 把 `infra/control` 只读挂载到
-`/srv/infra/control`，镜像内不复制第二份 DDL。
+- `0001_a0a_control`：执行 `infra/control/schema-a0a.sql`，**冻结为 24 表快照**，不再修改。
+  否则重放 0001 会得到漂移后的 schema、0002 变成空操作。
+- `0002_pairing_codes`：纯增量，执行 `infra/control/schema-0002-pairing.sql`，
+  补 `control.pairing_codes`，并修复 0001 漏掉的 `device_credentials` 授权。
+- 容器里由 compose 把 `infra/control` 只读挂载到 `/srv/infra/control`；0002 优先复用
+  `CONTROL_SCHEMA_SQL` 同目录，找不到再按仓库路径推导（容器内没有仓库路径）。
 
 ## D3-0：应用连接的最小权限角色（已落地并实测）
 
@@ -161,10 +164,25 @@ python -m app.run
 - 幂等：处理过的工单不再被候选查询命中；`FOR UPDATE SKIP LOCKED` 支持多 worker 并发。
 - 可复现负测：`python scripts/verify_retention.py`（10 项，覆盖四条分支 + 第二次幂等）。
 
+## 设备配对（D5-1）
+
+- `POST /api/v1/teams/{team_id}/devices/pairing-codes`（`admin`）：生成一次性码，
+  **只存 sha256**，明文仅在该响应出现一次；TTL 默认 10 分钟
+  （`CONTROL_PAIRING_CODE_TTL_MINUTES`，也可用请求里的 `ttl_minutes` 覆盖）。
+- `POST /api/v1/devices/pair`（未认证）：凭码换设备 + 凭据 + 团队授权。消费是
+  CAS（`consumed_at is null`），并发只有一个成功；设备、凭据、授权、消费标记同事务提交。
+- `DELETE /api/v1/teams/{team_id}/devices/{device_id}`（`admin`）：设备、团队授权、
+  未过期凭据一起撤销。设备表没有 `team_id`，归属只经 `device_team_grants` 判定，
+  非本团队一律 404。
+- 可复现负测：`python scripts/verify_d5_pairing.py`（10 项：401/404、哈希落库、
+  一次性重放 401、过期 401、跨团队撤销 404、级联撤销）。
+- 尚未实现：WSS 连接、PoP 签名校验、心跳（D5-2）。
+
 ## 仍需后续补的
 
 - `control_api_app` 的占位密码、Prompt 占位密钥都不能用于生产。
 - `decrypt_prompt` 已实现但尚无调用方，D6 派工时由 dispatcher 使用。
+- D5-2：`/ws/devices` 的 challenge/PoP 签名校验、连接注册表、hello/heartbeat。
 - D6：offer/claim 调 `assert_dispatch_allowed`，并把
-  `CONTROL_EXPECTED_INCARNATION` 设为 `cluster_meta.incarnation_id`。
-- D5/D6：WSS 网关与本机 daemon（派工、租约、对账）。
+  `CONTROL_EXPECTED_INCARNATION` 设为 `cluster_meta.incarnation_id`；
+  本机 daemon 的 managed 模式与 `decrypt_prompt` 下发。
