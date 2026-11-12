@@ -16,6 +16,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .crypto import PromptCipherError, decrypt_prompt
 from .dispatch_gate import evaluate_dispatch_gate
 from .events import append_ticket_event, ensure_stream_cursor
 
@@ -578,7 +579,12 @@ async def finalize_assignment(
 
 
 async def pending_offers(session: AsyncSession, *, device_id: UUID | str) -> list[dict[str, object]]:
-    """重连补偿：按 device 扫未过期的 offer，按原 command_key 重发，daemon 自行去重。"""
+    """重连补偿 + 在线推送共用的 offer 构造。
+
+    Prompt 在这里解密后随帧下发（TLS 传输）。**解密失败一律不发**：宁可让 daemon
+    重连重试，也不能把半成品 offer 发出去。journal 只记 prompt_hash，不落正文。
+    artifact 存储的工单暂不下发正文，因此这里只挑 inline。
+    """
     team_id = await team_for_device(session, device_id)
     if team_id is None:
         return []
@@ -588,28 +594,41 @@ async def pending_offers(session: AsyncSession, *, device_id: UUID | str) -> lis
             text(
                 "select c.assignment_id, c.command_key, c.expires_at, "
                 "       a.ticket_id, a.project_id, a.workspace_binding_id, "
-                "       a.lease_epoch, a.attempt_no "
+                "       a.lease_epoch, a.attempt_no, "
+                "       t.prompt_ciphertext, t.prompt_nonce, t.prompt_key_version, "
+                "       t.prompt_hash "
                 "from control.dispatch_commands c "
                 "join control.assignments a on a.id = c.assignment_id "
+                "join control.tickets t on t.id = a.ticket_id "
                 "where c.device_id = :d and c.team_id = :t and c.kind = 'offer' "
                 "  and c.state in ('pending', 'sent') and c.expires_at > now() "
                 "  and a.state = 'OFFERED' "
+                "  and t.prompt_storage = 'inline' and t.prompt_expires_at > now() "
                 "order by c.created_at"
             ),
             {"d": str(device_id), "t": str(team_id)},
         )
     ).all()
-    return [
-        {
-            "type": "offer",
-            "assignment_id": str(r[0]),
-            "command_key": r[1],
-            "expires_at": r[2].isoformat() if hasattr(r[2], "isoformat") else str(r[2]),
-            "ticket_id": str(r[3]),
-            "project_id": str(r[4]),
-            "workspace_binding_id": str(r[5]),
-            "lease_epoch": int(r[6]),
-            "attempt_no": int(r[7]),
-        }
-        for r in rows
-    ]
+
+    offers: list[dict[str, object]] = []
+    for r in rows:
+        try:
+            prompt = decrypt_prompt(r[8], r[9], int(r[10]))
+        except PromptCipherError:
+            continue
+        offers.append(
+            {
+                "type": "offer",
+                "assignment_id": str(r[0]),
+                "command_key": r[1],
+                "expires_at": r[2].isoformat() if hasattr(r[2], "isoformat") else str(r[2]),
+                "ticket_id": str(r[3]),
+                "project_id": str(r[4]),
+                "workspace_binding_id": str(r[5]),
+                "lease_epoch": int(r[6]),
+                "attempt_no": int(r[7]),
+                "prompt": prompt,
+                "prompt_hash": r[11],
+            }
+        )
+    return offers

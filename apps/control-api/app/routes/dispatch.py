@@ -14,8 +14,9 @@ from ..db import get_session, set_tenant_context
 from ..deps import AuthContext, require_team_role
 from ..dispatch_gate import DispatchGateError, assert_dispatch_allowed
 from ..dispatch_service import cancel_ticket as cancel_ticket_service
-from ..dispatch_service import retry_assignment
+from ..dispatch_service import pending_offers, retry_assignment
 from ..events import append_ticket_event, ensure_stream_cursor
+from ..registry import registry
 
 router = APIRouter(
     prefix="/api/v1/teams/{team_id}/tickets/{ticket_id}", tags=["dispatch"]
@@ -210,10 +211,18 @@ async def dispatch_ticket(
         assignment_id=assignment_id,
     )
     await session.commit()
+
+    # 设备在线就立刻推；离线返回 delivered=false，靠 hello 时的重连补偿兜底。
+    offer = next(
+        (o for o in await pending_offers(session, device_id=body.device_id)
+         if o["assignment_id"] == str(assignment_id)),
+        None,
+    )
+    delivered = bool(offer) and await registry.send(str(body.device_id), offer)
     return {
         "assignment_id": str(assignment_id), "attempt_no": attempt_no,
         "lease_epoch": lease_epoch, "command_key": command_key,
-        "ticket_sequence": sequence, "reused": False,
+        "ticket_sequence": sequence, "reused": False, "delivered": delivered,
     }
 
 

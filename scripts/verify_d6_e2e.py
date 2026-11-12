@@ -19,16 +19,14 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 import uuid
 from pathlib import Path
-
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from app.daemon.config import DaemonConfig
 from app.daemon.journal import Journal
 from app.daemon.ws_client import DeviceClient
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 PASSWORD = "D6E2E#2026"
 ORG_SLUG = "a0a-d6e-verify"
@@ -110,7 +108,7 @@ async def main_async() -> int:
                               encoding="utf-8", errors="replace", timeout=120)
 
     org, team, user, device = (str(uuid.uuid4()) for _ in range(4))
-    project, conv, ticket, binding = (str(uuid.uuid4()) for _ in range(4))
+    project, conv, binding = (str(uuid.uuid4()) for _ in range(3))
     private = Ed25519PrivateKey.generate()
     public = b64url(private.public_key().public_bytes(
         serialization.Encoding.Raw, serialization.PublicFormat.Raw))
@@ -159,13 +157,6 @@ insert into control.projects (id, team_id, owner_id, slug, name)
   values ('{project}','{team}','{user}','d6e-proj','D6E Project');
 insert into control.conversations (id, team_id, project_id, owner_id, title)
   values ('{conv}','{team}','{project}','{user}','d6e-conv');
-insert into control.tickets (
-  id, team_id, project_id, conversation_id, owner_id, status, prompt_storage,
-  prompt_ciphertext, prompt_nonce, prompt_key_version, prompt_hash, prompt_expires_at,
-  policy_version, idempotency_key, request_hash)
-  values ('{ticket}','{team}','{project}','{conv}','{user}','QUEUED','inline',
-          decode('00','hex'), decode('00','hex'), 1, 'h', now() + interval '30 days',
-          'v1','d6e-t1','r1');
 insert into control.devices (id, owner_id, machine_label, public_key)
   values ('{device}','{user}','d6e-device','{public}');
 insert into control.device_team_grants (team_id, device_id, granted_by)
@@ -173,7 +164,6 @@ insert into control.device_team_grants (team_id, device_id, granted_by)
 insert into control.workspace_bindings (
   id, device_id, project_id, workspace_ref, workspace_identity_hash)
   values ('{binding}','{device}','{project}','d6e-ws','hash-d6e');
-insert into control.event_stream_cursors (stream_id, next_sequence) values ('{ticket}',1);
 """
         r = await asyncio.to_thread(psql, fixture)
         if r.returncode:
@@ -194,13 +184,17 @@ insert into control.event_stream_cursors (stream_id, next_sequence) values ('{ti
             resp.read()
         cookie = "; ".join(f"{c.name}={c.value}" for c in jar)
 
-        code, dispatched = await asyncio.to_thread(
-            post_json, args.base_url, f"/api/v1/teams/{team}/tickets/{ticket}/dispatch",
-            {"device_id": device, "workspace_binding_id": binding}, cookie)
+        # 通过 API 真实建票（inline 加密），而不是直接插占位密文。
+        prompt_text = "D6E: produce a patch for the sample project"
+        code, created = await asyncio.to_thread(
+            post_json, args.base_url, f"/api/v1/teams/{team}/projects/{project}/tickets",
+            {"conversation_id": conv, "idempotency_key": "d6e-t1",
+             "request_hash": "r1", "policy_version": "v1", "prompt": prompt_text},
+            cookie)
         if code != 201:
-            print("dispatch failed:", code, dispatched, file=sys.stderr)
+            print("create ticket failed:", code, created, file=sys.stderr)
             return 1
-        assignment_id = dispatched["assignment_id"]
+        ticket = created["id"]
 
         config = DaemonConfig(
             ws_url=args.ws_url, device_id=device,
@@ -211,9 +205,11 @@ insert into control.event_stream_cursors (stream_id, next_sequence) values ('{ti
         )
         journal = Journal(journal_dir)
         executed: list[str] = []
+        seen_prompt: list[str] = []
 
-        async def fake_runner(_args, *, event_sink=None, **_kwargs):
+        async def fake_runner(runner_args, *, event_sink=None, **_kwargs):
             executed.append("run")
+            seen_prompt.append(str(runner_args.question))
             event_sink({"step": "plan"})
             event_sink({"step": "apply"})
             return 0
@@ -223,6 +219,15 @@ insert into control.event_stream_cursors (stream_id, next_sequence) values ('{ti
             args_factory=lambda offer: argparse.Namespace(question=offer.get("prompt", "")),
         )
         daemon_task = asyncio.create_task(client.run_session())
+        await asyncio.sleep(2)  # 等 hello 完成，确保走在线推送而不是重连补偿
+
+        code, dispatched = await asyncio.to_thread(
+            post_json, args.base_url, f"/api/v1/teams/{team}/tickets/{ticket}/dispatch",
+            {"device_id": device, "workspace_binding_id": binding}, cookie)
+        if code != 201:
+            print("dispatch failed:", code, dispatched, file=sys.stderr)
+            return 1
+        assignment_id = dispatched["assignment_id"]
 
         state = ""
         for _ in range(60):
@@ -243,6 +248,8 @@ insert into control.event_stream_cursors (stream_id, next_sequence) values ('{ti
         outbox_left = journal.pending_events(assignment_id)
 
         checks = [
+            ("offer delivered to online device", bool(dispatched.get("delivered"))),
+            ("prompt reached daemon verbatim", seen_prompt == [prompt_text]),
             ("daemon executed offer once", executed == ["run"]),
             ("ticket COMPLETED / assignment FINISHED", state == "COMPLETED|FINISHED"),
             ("two daemon events persisted with source_sequence",

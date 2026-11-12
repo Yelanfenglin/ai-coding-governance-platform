@@ -131,7 +131,12 @@ async def device_socket(ws: WebSocket) -> None:
             ).first()
 
         await registry.register(device_id, ws)
-        await ws.send_json(
+
+        async def send(payload: dict[str, Any]) -> None:
+            # 与 HTTP 路由（dispatch/cancel）的推送共用同一把连接锁，避免帧交错。
+            await registry.send(str(device_id), payload)
+
+        await send(
             {
                 "type": "hello_ack",
                 "device_id": device_id,
@@ -147,7 +152,7 @@ async def device_socket(ws: WebSocket) -> None:
         async with SessionLocal() as session:
             await set_app_role(session)
             for offer in await pending_offers(session, device_id=device_id):
-                await ws.send_json(offer)
+                await send(offer)
 
         while True:
             try:
@@ -161,7 +166,7 @@ async def device_socket(ws: WebSocket) -> None:
                 continue
             kind = message.get("type")
             if kind == "heartbeat":
-                await ws.send_json(
+                await send(
                     {"type": "heartbeat_ack", "server_time": datetime.now(UTC).isoformat()}
                 )
             elif kind == "claim":
@@ -177,9 +182,9 @@ async def device_socket(ws: WebSocket) -> None:
                 except (ValueError, TypeError):
                     result = {"ok": False, "code": 4400, "detail": "malformed claim"}
                 if result.get("ok"):
-                    await ws.send_json({"type": "claim_ack", **result})
+                    await send({"type": "claim_ack", **result})
                 else:
-                    await ws.send_json(
+                    await send(
                         {"type": "error", "code": result.get("code"),
                          "detail": result.get("detail")}
                     )
@@ -198,13 +203,13 @@ async def device_socket(ws: WebSocket) -> None:
                 except (ValueError, TypeError):
                     result = {"ok": False, "code": 4400, "detail": "malformed ack"}
                 if result.get("ok"):
-                    await ws.send_json(
+                    await send(
                         {"type": "ack_ack",
                          "assignment_id": str(message.get("assignment_id") or ""),
                          "ticket_sequences": result["ticket_sequences"]}
                     )
                 else:
-                    await ws.send_json(
+                    await send(
                         {"type": "error", "code": result.get("code"),
                          "detail": result.get("detail")}
                     )
@@ -221,9 +226,9 @@ async def device_socket(ws: WebSocket) -> None:
                 except (ValueError, TypeError):
                     result = {"ok": False, "code": 4400, "detail": "malformed cancel_ack"}
                 if result.get("ok"):
-                    await ws.send_json({"type": "cancel_ack", **result})
+                    await send({"type": "cancel_ack", **result})
                 else:
-                    await ws.send_json(
+                    await send(
                         {"type": "error", "code": result.get("code"),
                          "detail": result.get("detail")}
                     )
@@ -244,9 +249,9 @@ async def device_socket(ws: WebSocket) -> None:
                     result = {"ok": False, "code": 4400,
                               "detail": "malformed assignment.final"}
                 if result.get("ok"):
-                    await ws.send_json({"type": "final_ack", **result})
+                    await send({"type": "final_ack", **result})
                 else:
-                    await ws.send_json(
+                    await send(
                         {"type": "error", "code": result.get("code"),
                          "detail": result.get("detail")}
                     )
@@ -255,7 +260,7 @@ async def device_socket(ws: WebSocket) -> None:
                 await _close(ws, CLOSE_AUTH, "server nonce already consumed")
                 return
             else:
-                await ws.send_json(
+                await send(
                     {"type": "error", "code": 4400, "detail": "unsupported frame type"}
                 )
     except WebSocketDisconnect:

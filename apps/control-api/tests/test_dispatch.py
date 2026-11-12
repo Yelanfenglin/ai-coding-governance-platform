@@ -162,4 +162,4 @@ def test_dispatch_creates_event_command_and_assignment(monkeypatch) -> None:
     assert any("insert into control.assignments" in sql for sql in sqls)
     assert any("insert into control.dispatch_commands" in sql for sql in sqls)
     assert any("update control.tickets set status = 'DISPATCHING'" in sql for sql in sqls)
-    assert session.calls[-1][0] == "commit"
+    assert any(call[0] == "commit" for call in session.calls)

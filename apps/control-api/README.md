@@ -268,6 +268,19 @@ python -m app.run
   重连按 outbox 顺序重发未 ack 事件。
   control-api 侧新增 `assignment.final` 帧与 `finalize_assignment`
   （assignment → FINISHED/FAILED、ticket → COMPLETED/FAILED）。
-- 端到端：`PYTHONPATH=apps/agent-runtime python scripts/verify_d6_e2e.py`（注入式
-  fake runner，不碰真实模型；验证 offer→claim→事件→ack→final 与 outbox 清空）。
-- 剩余：`decrypt_prompt` 随 offer 下发；cancel 目前靠重连补发，还没有在线主动推送。
+- **Prompt 随 offer 下发**：`pending_offers` 在服务端解密 inline Prompt 后放进帧；
+  解密失败（密钥缺失 / 版本不符 / 篡改）**一律不发**，宁可让 daemon 重连重试。
+  daemon 只落 `prompt_hash`（journal 白名单保证），事件与日志不落正文。
+  `artifact` 工单暂不下发正文，待 D7 接工件分发。
+- **在线推送**：`registry.send` 带 per-connection 锁（HTTP 路由与 WSS 收帧会并发写同一
+  socket）；dispatch 后立即推给在线设备，离线返回 `delivered=false`，靠 hello 补偿。
+- 端到端（**必须用 agent-runtime venv**，rag-api venv 缺 PyYAML）：
+
+  ```bash
+  PYTHONPATH=apps/agent-runtime apps/agent-runtime/.venv/Scripts/python.exe \
+      scripts/verify_d6_e2e.py
+  ```
+
+  7 项：在线投递、Prompt 原文到达 daemon、只执行一次、COMPLETED/FINISHED、
+  daemon 事件带 `source_sequence`、服务端 `ticket_sequence` 连续、outbox 清空。
+- 剩余：cancel 仍靠重连补发，还没有在线主动推送。
