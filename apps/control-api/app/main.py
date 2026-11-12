@@ -17,6 +17,7 @@ from .routes.teams import router as teams_router
 from .routes.tickets import item_router as tickets_item_router
 from .routes.tickets import list_router as tickets_list_router
 from .settings import settings
+from .ws import router as ws_router
 
 
 @asynccontextmanager
@@ -35,6 +36,7 @@ app.include_router(devices_router)
 app.include_router(devices_pair_router)
 app.include_router(tickets_list_router)
 app.include_router(tickets_item_router)
+app.include_router(ws_router)
 
 
 @app.get("/health/live")

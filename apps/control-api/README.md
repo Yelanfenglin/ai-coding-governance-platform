@@ -176,13 +176,33 @@ python -m app.run
   非本团队一律 404。
 - 可复现负测：`python scripts/verify_d5_pairing.py`（10 项：401/404、哈希落库、
   一次性重放 401、过期 401、跨团队撤销 404、级联撤销）。
-- 尚未实现：WSS 连接、PoP 签名校验、心跳（D5-2）。
+- WSS 连接、PoP 签名、心跳见下一节（D5-2）；offer/claim 仍待 D5-3。
+
+## 设备 WSS（D5-2）
+
+- `/ws/devices`。帧序：`challenge`（server_nonce，10s TTL）→ `hello`
+  （device_id + client_nonce + Ed25519 签名）→ `hello_ack`（deployment_generation /
+  incarnation_id / dispatch_enabled / heartbeat_interval / capabilities）→
+  应用层 `heartbeat` / `heartbeat_ack`。
+- 签名载荷是 **80 字节二进制**：`server_nonce(32B) || client_nonce(32B) ||
+  device_id(UUID 16B)`。**不要按字符串直接拼**——client_nonce 客户端可控，边界会歧义。
+- 公钥与签名统一 base64url（raw 32B Ed25519，不用 PEM）。
+- 关闭码：**4401** 签名或 nonce 失败、**4403** 设备未配对/已撤销/无团队授权、
+  **4408** 未按时 hello 或心跳超时、**4001** 被同设备的新连接替换。
+- nonce 一次性：hello 到达即消费；同一连接重复 hello 直接 4401。
+- 注册表是**进程内** `device_id -> WebSocket`；单副本够用，多副本必须换 Redis 路由。
+  断开只影响在线状态，不改变 ticket / assignment 真相。
+- 可复现负测（宿主机需临时装客户端，服务端容器自带）：
+
+  ```bash
+  pip install --target output/wsdeps "websockets>=13,<16"
+  PYTHONPATH=output/wsdeps python scripts/verify_d5_ws.py
+  ```
 
 ## 仍需后续补的
 
 - `control_api_app` 的占位密码、Prompt 占位密钥都不能用于生产。
 - `decrypt_prompt` 已实现但尚无调用方，D6 派工时由 dispatcher 使用。
-- D5-2：`/ws/devices` 的 challenge/PoP 签名校验、连接注册表、hello/heartbeat。
-- D6：offer/claim 调 `assert_dispatch_allowed`，并把
-  `CONTROL_EXPECTED_INCARNATION` 设为 `cluster_meta.incarnation_id`；
-  本机 daemon 的 managed 模式与 `decrypt_prompt` 下发。
+- D5-3：offer / claim / ack + 双序号；入口调 `assert_dispatch_allowed`，重复 offer 返回旧 claim。
+- D6：本机 daemon 的 managed 模式（fsync journal → claim → run_once + 对账），
+  `decrypt_prompt` 随 offer 下发。

@@ -1,0 +1,187 @@
+from __future__ import annotations
+
+import secrets
+import time
+from uuid import uuid4
+
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+import app.ws as ws_module
+from app import pop
+from app.main import app
+from app.pop import b64url_encode, signing_payload
+from app.registry import registry
+
+
+class _Result:
+    def __init__(self, row: object = None) -> None:
+        self._row = row
+
+    def first(self) -> object:
+        return self._row
+
+
+class _Session:
+    def __init__(self, device: object = None, grant: object = None,
+                 meta: object = None) -> None:
+        self.device = device
+        self.grant = grant
+        self.meta = meta
+
+    async def execute(self, statement: object, params: object = None) -> _Result:
+        sql = str(statement)
+        if "from control.devices" in sql:
+            return _Result(self.device)
+        if "from control.device_team_grants" in sql:
+            return _Result(self.grant)
+        if "from control.cluster_meta" in sql:
+            return _Result(self.meta)
+        return _Result()
+
+    async def __aenter__(self) -> _Session:
+        return self
+
+    async def __aexit__(self, *_args: object) -> None:
+        return None
+
+
+@pytest.fixture(autouse=True)
+def _clean_registry():
+    registry.clear()
+    yield
+    registry.clear()
+
+
+def _keypair() -> tuple[Ed25519PrivateKey, str]:
+    private = Ed25519PrivateKey.generate()
+    raw = private.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+    return private, b64url_encode(raw)
+
+
+def _hello(private: Ed25519PrivateKey, device_id: str, server_nonce: str) -> dict:
+    client_nonce = b64url_encode(secrets.token_bytes(32))
+    payload = signing_payload(server_nonce, client_nonce, device_id)
+    return {
+        "type": "hello",
+        "device_id": device_id,
+        "client_nonce": client_nonce,
+        "signature": b64url_encode(private.sign(payload)),
+    }
+
+
+def _patch_session(monkeypatch, device: object, grant: object = (1,),
+                   meta: object = (7, uuid4(), False)) -> None:
+    monkeypatch.setattr(ws_module, "SessionLocal", lambda: _Session(device, grant, meta))
+
+
+def _expect_close(ws, code: int) -> None:
+    with pytest.raises(WebSocketDisconnect) as exc:
+        ws.receive_json()
+    assert exc.value.code == code
+
+
+def test_hello_ack_carries_generation_and_capabilities(monkeypatch) -> None:
+    private, public = _keypair()
+    device_id = str(uuid4())
+    incarnation = uuid4()
+    _patch_session(monkeypatch, (public, "active"), (1,), (7, incarnation, False))
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/devices") as ws:
+            challenge = ws.receive_json()
+            assert challenge["type"] == "challenge"
+            ws.send_json(_hello(private, device_id, challenge["server_nonce"]))
+            ack = ws.receive_json()
+            assert ack["type"] == "hello_ack"
+            assert ack["device_id"] == device_id
+            assert ack["deployment_generation"] == 7
+            assert ack["incarnation_id"] == str(incarnation)
+            assert ack["capabilities"] == ["heartbeat"]
+            assert registry.is_online(device_id)
+
+
+def test_bad_signature_closes_4401(monkeypatch) -> None:
+    _, public = _keypair()
+    other_private, _ = _keypair()
+    _patch_session(monkeypatch, (public, "active"))
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/devices") as ws:
+            challenge = ws.receive_json()
+            ws.send_json(_hello(other_private, str(uuid4()), challenge["server_nonce"]))
+            _expect_close(ws, 4401)
+
+
+def test_unknown_device_closes_4403(monkeypatch) -> None:
+    private, _ = _keypair()
+    _patch_session(monkeypatch, None)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/devices") as ws:
+            challenge = ws.receive_json()
+            ws.send_json(_hello(private, str(uuid4()), challenge["server_nonce"]))
+            _expect_close(ws, 4403)
+
+
+def test_revoked_device_closes_4403(monkeypatch) -> None:
+    private, public = _keypair()
+    _patch_session(monkeypatch, (public, "revoked"))
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/devices") as ws:
+            challenge = ws.receive_json()
+            ws.send_json(_hello(private, str(uuid4()), challenge["server_nonce"]))
+            _expect_close(ws, 4403)
+
+
+def test_second_hello_on_same_connection_closes_4401(monkeypatch) -> None:
+    private, public = _keypair()
+    device_id = str(uuid4())
+    _patch_session(monkeypatch, (public, "active"))
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/devices") as ws:
+            challenge = ws.receive_json()
+            ws.send_json(_hello(private, device_id, challenge["server_nonce"]))
+            assert ws.receive_json()["type"] == "hello_ack"
+            ws.send_json(_hello(private, device_id, challenge["server_nonce"]))
+            _expect_close(ws, 4401)
+
+
+def test_heartbeat_ack_and_registry_cleanup(monkeypatch) -> None:
+    private, public = _keypair()
+    device_id = str(uuid4())
+    _patch_session(monkeypatch, (public, "active"))
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/devices") as ws:
+            challenge = ws.receive_json()
+            ws.send_json(_hello(private, device_id, challenge["server_nonce"]))
+            assert ws.receive_json()["type"] == "hello_ack"
+            ws.send_json({"type": "heartbeat"})
+            ack = ws.receive_json()
+            assert ack["type"] == "heartbeat_ack" and ack["server_time"]
+
+    for _ in range(40):
+        if not registry.online_devices():
+            break
+        time.sleep(0.05)
+    assert registry.online_devices() == []
+
+
+def test_expired_nonce_closes_4401(monkeypatch) -> None:
+    private, public = _keypair()
+    _patch_session(monkeypatch, (public, "active"))
+    monkeypatch.setattr(pop, "NONCE_TTL_SECONDS", -1)  # 下发即过期
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/devices") as ws:
+            challenge = ws.receive_json()
+            ws.send_json(_hello(private, str(uuid4()), challenge["server_nonce"]))
+            _expect_close(ws, 4401)

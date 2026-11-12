@@ -1,0 +1,166 @@
+"""设备 WSS 端点：challenge -> hello(PoP) -> hello_ack -> heartbeat（D5-2）。
+
+帧序：
+    server: {"type":"challenge","server_nonce":...,"expires_in":10}
+    client: {"type":"hello","device_id":...,"client_nonce":...,"signature":...}
+    server: {"type":"hello_ack", ...} | close(4401/4403/4408)
+
+关闭码：4401 认证失败、4403 设备未配对/已撤销/无授权、4408 超时、4001 被新连接替换。
+offer/claim/ack 留给 D5-3；这里对未知帧回 error 但不断连，便于后续协议扩展。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+from datetime import UTC, datetime
+from typing import Any
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from sqlalchemy import text
+
+from .db import SessionLocal, set_app_role
+from .pop import (
+    CONNECT_TIMEOUT_SECONDS,
+    NONCE_TTL_SECONDS,
+    consume_server_nonce,
+    issue_server_nonce,
+    signing_payload,
+    verify_signature,
+)
+from .registry import registry
+
+router = APIRouter()
+
+CLOSE_AUTH = 4401
+CLOSE_DEVICE = 4403
+CLOSE_TIMEOUT = 4408
+HEARTBEAT_INTERVAL_SECONDS = 20
+HEARTBEAT_TIMEOUT_SECONDS = HEARTBEAT_INTERVAL_SECONDS * 3
+
+
+async def _close(ws: WebSocket, code: int, reason: str) -> None:
+    with suppress(Exception):
+        await ws.close(code=code, reason=reason)
+
+
+async def _load_device(session: Any, device_id: str) -> tuple[str, str] | None:
+    row = (
+        await session.execute(
+            text("select public_key, status from control.devices where id = :d"),
+            {"d": device_id},
+        )
+    ).first()
+    return (str(row[0]), str(row[1])) if row else None
+
+
+async def _has_active_grant(session: Any, device_id: str) -> bool:
+    row = (
+        await session.execute(
+            text(
+                "select 1 from control.device_team_grants "
+                "where device_id = :d and status = 'active' limit 1"
+            ),
+            {"d": device_id},
+        )
+    ).first()
+    return row is not None
+
+
+@router.websocket("/ws/devices")
+async def device_socket(ws: WebSocket) -> None:
+    await ws.accept()
+    nonce = issue_server_nonce()
+    await ws.send_json(
+        {"type": "challenge", "server_nonce": nonce, "expires_in": NONCE_TTL_SECONDS}
+    )
+
+    device_id: str | None = None
+    try:
+        try:
+            hello = await asyncio.wait_for(
+                ws.receive_json(), timeout=CONNECT_TIMEOUT_SECONDS
+            )
+        except (TimeoutError, WebSocketDisconnect):
+            await _close(ws, CLOSE_TIMEOUT, "no hello before connect timeout")
+            return
+
+        # nonce 必须先消费：无论后续字段/签名是否合法，都不允许同一条 challenge 重试。
+        if not consume_server_nonce(nonce):
+            await _close(ws, CLOSE_AUTH, "invalid or expired server nonce")
+            return
+        if not isinstance(hello, dict) or hello.get("type") != "hello":
+            await _close(ws, CLOSE_AUTH, "expected hello frame")
+            return
+
+        device_id = str(hello.get("device_id") or "")
+        client_nonce = str(hello.get("client_nonce") or "")
+        signature = str(hello.get("signature") or "")
+        try:
+            payload = signing_payload(nonce, client_nonce, device_id)
+        except (ValueError, KeyError):
+            await _close(ws, CLOSE_AUTH, "malformed hello payload")
+            return
+
+        async with SessionLocal() as session:
+            await set_app_role(session)
+            device = await _load_device(session, device_id)
+            if device is None or device[1] != "active":
+                await _close(ws, CLOSE_DEVICE, "device not paired or not active")
+                return
+            if not verify_signature(device[0], payload, signature):
+                await _close(ws, CLOSE_AUTH, "signature verification failed")
+                return
+            if not await _has_active_grant(session, device_id):
+                await _close(ws, CLOSE_DEVICE, "device has no active team grant")
+                return
+            meta = (
+                await session.execute(
+                    text(
+                        "select deployment_generation, incarnation_id, dispatch_enabled "
+                        "from control.cluster_meta where id"
+                    )
+                )
+            ).first()
+
+        await registry.register(device_id, ws)
+        await ws.send_json(
+            {
+                "type": "hello_ack",
+                "device_id": device_id,
+                "deployment_generation": int(meta[0]) if meta else None,
+                "incarnation_id": str(meta[1]) if meta else None,
+                "dispatch_enabled": bool(meta[2]) if meta else None,
+                "heartbeat_interval": HEARTBEAT_INTERVAL_SECONDS,
+                "capabilities": ["heartbeat"],
+            }
+        )
+
+        while True:
+            try:
+                message = await asyncio.wait_for(
+                    ws.receive_json(), timeout=HEARTBEAT_TIMEOUT_SECONDS
+                )
+            except TimeoutError:
+                await _close(ws, CLOSE_TIMEOUT, "heartbeat timeout")
+                return
+            if not isinstance(message, dict):
+                continue
+            kind = message.get("type")
+            if kind == "heartbeat":
+                await ws.send_json(
+                    {"type": "heartbeat_ack", "server_time": datetime.now(UTC).isoformat()}
+                )
+            elif kind == "hello":
+                # 同一连接的 challenge 已消费，重复 hello 必须拒绝。
+                await _close(ws, CLOSE_AUTH, "server nonce already consumed")
+                return
+            else:
+                await ws.send_json(
+                    {"type": "error", "code": 4400, "detail": "unsupported frame type"}
+                )
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if device_id is not None:
+            registry.unregister(device_id, ws)
