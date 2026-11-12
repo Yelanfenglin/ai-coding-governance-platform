@@ -10,6 +10,7 @@ dependencies = [
   "psycopg[binary]>=3.2,<4",
   "alembic>=1.14,<2",
   "pydantic-settings>=2.7,<3",
+  "argon2-cffi>=23,<26",
 ]
 
 [project.optional-dependencies]
@@ -36,3 +37,5 @@ line-length = 120
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+# FastAPI 依赖注入在签名默认值里写 Depends 是惯用法
+ignore = ["B008"]

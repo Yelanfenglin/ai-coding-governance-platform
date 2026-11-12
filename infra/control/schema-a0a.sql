@@ -404,20 +404,34 @@ do $$ begin
   if not exists (select from pg_roles where rolname='audit_writer') then
     create role audit_writer nologin;
   end if;
+  -- 应用运行时的 login 角色：必须非超级用户、非 BYPASSRLS，否则 FORCE RLS 全被绕过。
+  -- 密码仅为本地开发占位；生产部署必须 ALTER ROLE 覆盖，且不要把真实密钥提交进仓库。
+  if not exists (select from pg_roles where rolname='control_api_app') then
+    create role control_api_app login password 'control-local-dev';
+  end if;
 end $$;
+
+do $$ begin
+  execute format('grant connect on database %I to control_api_app', current_database());
+end $$;
+grant control_api to control_api_app;
 
 grant usage on schema control to control_api, dispatcher, audit_writer;
 grant select, insert, update on control.tickets, control.conversations, control.projects,
       control.devices, control.device_team_grants, control.workspace_bindings,
       control.assignments, control.ticket_events, control.artifacts,
       control.domain_events, control.outbox_events, control.dispatch_commands,
-      control.users, control.user_identities, control.team_memberships,
+      control.organizations, control.teams, control.users, control.user_identities, control.team_memberships,
       control.auth_sessions, control.event_stream_cursors to control_api;
 grant select, insert on control.audit_events to control_api;
 grant select, update on control.assignments, control.dispatch_commands, control.outbox_events to dispatcher;
 grant select on control.assignment_leases, control.domain_events to dispatcher;
 grant select on control.tickets, control.projects, control.devices,
       control.device_team_grants, control.workspace_bindings to dispatcher;
+-- §3.4 双重门禁要求 offer/claim 每次读 cluster_meta；processed_events 供幂等消费。
+-- 原 §3.5 GRANT 清单漏了这两张表，应用角色读 cluster_meta 会 permission denied。
+grant select on control.cluster_meta, control.processed_events to control_api;
+grant select on control.cluster_meta to dispatcher;
 grant insert on control.audit_events to audit_writer;
 revoke update, delete on control.audit_events from control_api, dispatcher;
 

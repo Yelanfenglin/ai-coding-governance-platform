@@ -16,6 +16,8 @@ jobs:
             extras: dev,observability
           - app: apps/agent-runtime
             extras: dev,web,http,observability
+          - app: apps/control-api
+            extras: dev
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -81,3 +83,7 @@ jobs:
         env:
           PGPASSWORD: ci
         run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/verify_schema.sql
+      - name: Assert T1-T3 tenant isolation with the real app role
+        env:
+          PGPASSWORD: ci
+        run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/verify_rls.sql

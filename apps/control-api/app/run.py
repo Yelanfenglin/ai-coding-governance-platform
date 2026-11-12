@@ -18,8 +18,8 @@ def main() -> None:
 
     config = uvicorn.Config(
         "app.main:app",
-        host="127.0.0.1",
-        port=8090,
+        host=settings.host,
+        port=settings.port,
         log_level=settings.log_level.lower(),
     )
     server = uvicorn.Server(config)

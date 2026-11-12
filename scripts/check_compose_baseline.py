@@ -85,6 +85,30 @@ def main() -> int:
         "agent-runtime waits for rag-api healthy",
     )
 
+    # 5. D3-0：应用连接不能是超级用户，否则 FORCE RLS 全部被 BYPASSRLS 绕过。
+    control = services.get("control-api", {})
+    control_env = _environment(control)
+    app_url = str(control_env.get("CONTROL_APP_DATABASE_URL", ""))
+    migration_url = str(control_env.get("CONTROL_DATABASE_URL", ""))
+    check(
+        bool(control) and "control_api_app:" in app_url and "rag:" not in app_url,
+        "control-api app connection uses least-privilege control_api_app",
+    )
+    check("rag:" in migration_url, "control-api migration keeps DDL privileges")
+    check(
+        "ready" in _healthcheck(control),
+        "control-api healthcheck asserts ready",
+    )
+    check(
+        (control.get("depends_on") or {}).get("postgres", {}).get("condition")
+        == "service_healthy",
+        "control-api waits for postgres healthy",
+    )
+    check(
+        str(control_env.get("CONTROL_SCHEMA_SQL", "")).endswith("schema-a0a.sql"),
+        "control-api migration points at single DDL source",
+    )
+
     if failures:
         print(f"\n{len(failures)} baseline check(s) failed", file=sys.stderr)
         return 1

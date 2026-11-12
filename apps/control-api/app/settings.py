@@ -7,17 +7,25 @@ class Settings(BaseSettings):
     """Control API 配置。
 
     环境变量统一以 CONTROL_ 为前缀；.env 只放本机默认值，不进镜像。
-    - CONTROL_DATABASE_URL: 独立 control 库，不复用 rag_kb
+    - CONTROL_DATABASE_URL: 迁移用连接（需要建 schema/role 的 DDL 权限）
+    - CONTROL_APP_DATABASE_URL: 应用运行时连接，必须用最小权限 control_api_app 角色；
+      绝对不能填超级用户或 BYPASSRLS 角色，否则 FORCE RLS 全部失效
     - CONTROL_EXPECTED_INCARNATION: PITR 恢复门禁的外部期望值（不随 PG 备份回滚）
     """
 
     model_config = SettingsConfigDict(env_file=".env", env_prefix="CONTROL_", extra="ignore")
 
     database_url: str = "postgresql+psycopg://rag:change-me@127.0.0.1:5433/control"
+    app_database_url: str = (
+        "postgresql+psycopg://control_api_app:control-local-dev@127.0.0.1:5433/control"
+    )
     expected_incarnation: str | None = None
     cookie_secure: bool = False
     session_ttl_hours: int = 12
     log_level: str = "INFO"
+    # 容器内必须绑 0.0.0.0 端口映射才可达；本机开发默认 127.0.0.1
+    host: str = "127.0.0.1"
+    port: int = 8090
 
 
 settings = Settings()

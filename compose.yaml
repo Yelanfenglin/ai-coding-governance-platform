@@ -4,9 +4,10 @@ name: embedded-ai-coding
 #   POSTGRES_PASSWORD=... docker compose up -d --build
 #
 # 服务：
-#   postgres        —— 规格库（本栈独有，端口 5433，避开本机 5432 的 PG18）
+#   postgres        —— 规格库 rag_kb + 控制面库 control（端口 5433，避开本机 5432 的 PG18）
 #   rag-api         —— 规格检索与入库，启动前自动 alembic upgrade head
 #   agent-runtime   —— Agent 运行时 + Web 工作台
+#   control-api     —— A0a 控制面；应用连库用最小权限角色 control_api_app
 #
 # 依赖复用本机已有实例，不重复起：
 #   Milvus          —— 容器 rag-milvus，已挂在 rag-milvus-net 上
@@ -25,6 +26,8 @@ services:
       - "127.0.0.1:5433:5432"
     volumes:
       - pg-data:/var/lib/postgresql/data
+      # 仅在全新数据卷初始化时执行；已有实例请手动执行该脚本建 control 库。
+      - ./infra/control/init-control-db.sql:/docker-entrypoint-initdb.d/10-control-db.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U rag -d rag_kb"]
       interval: 5s
@@ -103,6 +106,40 @@ services:
       retries: 3
     extra_hosts:
       - "host.docker.internal:host-gateway"
+
+  control-api:
+    build: ./apps/control-api
+    restart: unless-stopped
+    environment:
+      # 迁移需要 DDL 权限（建 schema / role）；应用运行时必须用最小权限角色，
+      # 否则超级用户的 BYPASSRLS 会让 control schema 的 FORCE RLS 全部失效。
+      CONTROL_DATABASE_URL: postgresql+psycopg://rag:${POSTGRES_PASSWORD}@postgres:5432/control
+      CONTROL_APP_DATABASE_URL: postgresql+psycopg://control_api_app:${CONTROL_APP_PASSWORD:-control-local-dev}@postgres:5432/control
+      CONTROL_EXPECTED_INCARNATION: ${CONTROL_EXPECTED_INCARNATION:-}
+      # DDL 唯一来源，由只读挂载提供，镜像内不复制第二份。
+      CONTROL_SCHEMA_SQL: /srv/infra/control/schema-a0a.sql
+      CONTROL_HOST: 0.0.0.0
+    volumes:
+      - ./infra/control:/srv/infra/control:ro
+    command:
+      - sh
+      - -c
+      - "alembic upgrade head && exec python -m app.run"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8090:8090"
+    healthcheck:
+      # /health/ready 会同时检查 DB、恢复门禁与登录角色是否具备绕过 RLS 的能力。
+      test:
+        - CMD-SHELL
+        - >-
+          python -c "import json,sys,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:8090/health/ready',timeout=3)); sys.exit(0 if d.get('ready') else 1)"
+      interval: 30s
+      timeout: 5s
+      start_period: 40s
+      retries: 3
 
 volumes:
   pg-data:
