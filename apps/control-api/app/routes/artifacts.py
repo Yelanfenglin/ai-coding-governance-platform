@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import get_session, set_tenant_context
 from ..deps import AuthContext, require_team_role
+from ..settings import settings
 
 router = APIRouter(prefix="/api/v1/teams/{team_id}/artifacts", tags=["artifacts"])
 
@@ -39,12 +40,13 @@ async def stage_artifact(
                 "(id, team_id, kind, content_class, storage_ref, sha256, size_bytes, "
                 " state, retention_until) "
                 "values (:id, :t, 'prompt', :cc, :ref, :sha, :size, 'staging', "
-                "        now() + interval '30 days') "
+                "        now() + make_interval(days => :abs_days)) "
                 "returning id, state"
             ),
             {
                 "id": str(artifact_id), "t": str(team_id), "cc": body.content_class,
                 "ref": body.storage_ref, "sha": body.sha256, "size": body.size_bytes,
+                "abs_days": settings.prompt_absolute_retention_days,
             },
         )
     ).first()

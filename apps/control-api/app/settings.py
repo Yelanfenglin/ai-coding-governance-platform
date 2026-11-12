@@ -29,6 +29,10 @@ class Settings(BaseSettings):
     # Prompt 加密密钥：base64url(32B)，生产由密钥管理注入，不进仓库/镜像
     prompt_key: str | None = None
     prompt_key_version: int = 1
+    # Prompt 保留期（方案 §3.1 / §5 默认值）：终态交付后 7 天清除，
+    # 30 天绝对上限；到期强制 purged，并取消仍未派工的工单。
+    prompt_delivery_retention_days: int = 7
+    prompt_absolute_retention_days: int = 30
 
 
 settings = Settings()

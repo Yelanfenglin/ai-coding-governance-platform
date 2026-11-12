@@ -146,11 +146,25 @@ python -m app.run
 - 可复现负测：`python scripts/verify_d4_prompts.py`（12 项，含 staging 拒建票/拒派工、
   幂等重放、跨团队 404、inline 首事件 seq=1）。
 
+## Prompt 保留期清理（已落地）
+
+- `python -m app.retention --once`：平台级后台任务，cron 友好；`--interval` 可常驻轮询。
+  它**必须用迁移连接（rag）跨团队扫描**——清理要越过 FORCE RLS，不能用
+  `control_api_app`。
+- 两条规则（§3.1 / §5 默认值，可配）：
+  - `prompt_expires_at <= now()`：30 天绝对上限（`CONTROL_PROMPT_ABSOLUTE_RETENTION_DAYS`）。
+  - 终态（COMPLETED / CANCELLED / FAILED）且最后一条终态事件（无事件时回落到
+    `updated_at`）早于 `CONTROL_PROMPT_DELIVERY_RETENTION_DAYS`（默认 7 天）。
+- 副作用：`prompt_storage='purged'` 并清空 ciphertext / nonce / key_version /
+  artifact_ref（满足 DDL 的 CHECK）；仍未派工（QUEUED / BLOCKED / DISPATCHING /
+  CANCELLING）的工单转 `CANCELLED` 并追加 `ticket.prompt_purged` 事件。
+- 幂等：处理过的工单不再被候选查询命中；`FOR UPDATE SKIP LOCKED` 支持多 worker 并发。
+- 可复现负测：`python scripts/verify_retention.py`（10 项，覆盖四条分支 + 第二次幂等）。
+
 ## 仍需后续补的
 
 - `control_api_app` 的占位密码、Prompt 占位密钥都不能用于生产。
-- **交付后 7 天清除**尚未实现：目前只有 30 天绝对上限，没有把 inline/artifact
-  转成 `purged` 的清理任务（方案 §3.1 / §5）。
 - `decrypt_prompt` 已实现但尚无调用方，D6 派工时由 dispatcher 使用。
 - D6：offer/claim 调 `assert_dispatch_allowed`，并把
   `CONTROL_EXPECTED_INCARNATION` 设为 `cluster_meta.incarnation_id`。
+- D5/D6：WSS 网关与本机 daemon（派工、租约、对账）。

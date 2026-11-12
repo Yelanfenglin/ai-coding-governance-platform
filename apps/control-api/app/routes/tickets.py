@@ -18,6 +18,7 @@ from ..events import (
     ensure_stream_cursor,
     is_valid_transition,
 )
+from ..settings import settings
 
 list_router = APIRouter(
     prefix="/api/v1/teams/{team_id}/projects/{project_id}/tickets",
@@ -139,7 +140,7 @@ async def create_ticket(
             " policy_version, idempotency_key, request_hash) "
             "values (:id, :t, :p, :c, :u, 'QUEUED', "
             "        :storage, :ct, :nonce, :kver, :ref, :hash, "
-            "        now() + interval '30 days', :class, :policy, :idem, :req)"
+            "        now() + make_interval(days => :abs_days), :class, :policy, :idem, :req)"
         ),
         {
             "id": str(ticket_id), "t": str(team_id), "p": str(project_id),
@@ -148,6 +149,7 @@ async def create_ticket(
             "ref": str(artifact_ref) if artifact_ref else None, "hash": p_hash,
             "class": body.prompt_class, "policy": body.policy_version,
             "idem": body.idempotency_key, "req": body.request_hash,
+            "abs_days": settings.prompt_absolute_retention_days,
         },
     )
     await ensure_stream_cursor(session, ticket_id)
