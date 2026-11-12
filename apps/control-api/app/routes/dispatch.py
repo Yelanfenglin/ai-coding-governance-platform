@@ -270,4 +270,13 @@ async def cancel_ticket_endpoint(
             status_code=http_status,
             detail={"code": "cancel_blocked", "reason": result.get("detail")},
         )
+    # 在线就立即推 cancel.request；离线靠重连补偿（dispatch_commands 里仍有 pending 记录）。
+    if result.get("command") == "cancel":
+        frame = {
+            "type": "cancel.request",
+            "assignment_id": result["assignment_id"],
+            "lease_epoch": result["lease_epoch"],
+            "reason": body.reason or "",
+        }
+        result["delivered"] = await registry.send(str(result["device_id"]), frame)
     return result

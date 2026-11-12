@@ -415,7 +415,7 @@ async def cancel_ticket(
         await session.commit()
         return {"ok": True, "cancelled": False, "command": "cancel",
                 "ticket_status": "CANCELLING", "assignment_id": str(assignment_id),
-                "lease_epoch": epoch}
+                "device_id": str(device_id), "lease_epoch": epoch}
 
     changed = (
         await session.execute(
