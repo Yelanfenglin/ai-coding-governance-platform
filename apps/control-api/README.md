@@ -106,9 +106,32 @@ python -m app.run
 - 可复现负测：`python scripts/verify_projects.py`（401 / 403 / 201 / 幂等 200 /
   跨团队 404 / 无跨团队泄露），临时 fixture 在 finally 里清理。
 
+## D4 第二批：conversations / 事件游标 / 状态机
+
+- `POST|GET /api/v1/teams/{team_id}/projects/{project_id}/conversations`（member）：
+  先校验 project 归属该 team，SQL 全程显式带 `team_id`（该表没有 RLS）。
+- `app/events.py`：`ensure_stream_cursor` / `allocate_ticket_sequence` /
+  `append_ticket_event`。游标用 `UPDATE ... RETURNING next_sequence - 1` 行锁分配，
+  必须与事件 INSERT 在**同一事务**，提交成功后才允许对外通知；
+  `TICKET_TRANSITIONS` 是 A0a 最小合法流转白名单。
+- `GET /api/v1/teams/{team_id}/projects/{project_id}/tickets`（列表）、
+  `GET /api/v1/teams/{team_id}/tickets/{ticket_id}`（详情 + 有序事件）、
+  `POST .../tickets/{ticket_id}/transitions`（CAS 状态转换）。
+  tickets / ticket_events 有 FORCE RLS，仍额外显式带 `team_id` 做双保险。
+  非法流转 **409**、`purged` 工单派工类流转 **410**、并发 CAS 失败 **409**。
+- 可复现负测：`python scripts/verify_d4_batch2.py`（11 项，含事件序列 1,2 连续、
+  跨团队 404、purged 410、非法 409），fixture 在 finally 清理。
+
+**`POST /tickets` 尚未实现，是有意的**：`tickets` 的 CHECK 要求创建时必须落在
+`inline / artifact / purged` 三态之一，而 `inline` 需要 AES-GCM 密文、`artifact`
+需要 staging→active 与预分配 ID。创建接口必须和 Prompt 三态那一批一起做完，
+不能先做半个。DDL 里的 `(team_id, owner_id, idempotency_key)` 唯一约束已就位，
+幂等逻辑随 `POST /tickets` 一起落地。
+
 ## 仍需后续补的
 
 - `control_api_app` 的占位密码不能用于生产。
-- conversations / tickets 端点、Prompt 三态（inline 加密、artifact 的
-  staging→active 与预分配 ID、purged 返回 410）、ticket 幂等键与 `ticket_sequence` 游标。
+- Prompt 三态（inline AES-GCM、artifact 的 staging→active + 预分配 ID + 可延迟 FK、
+  purged 410）+ `POST /tickets` 幂等键 `(team_id, owner_id, idempotency_key)`；
+  需要新增 `cryptography` 依赖，单独一批。
 - D6：在 offer/claim 入口调用 `assert_dispatch_allowed`。
