@@ -5,13 +5,16 @@ import json
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import get_session, set_tenant_context
 from ..deps import AuthContext, require_team_role
 from ..dispatch_gate import DispatchGateError, assert_dispatch_allowed
+from ..dispatch_service import cancel_ticket as cancel_ticket_service
+from ..dispatch_service import retry_assignment
 from ..events import append_ticket_event, ensure_stream_cursor
 
 router = APIRouter(
@@ -27,6 +30,11 @@ class DispatchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     device_id: UUID
     workspace_binding_id: UUID
+
+
+class CancelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: str | None = Field(default=None, max_length=500)
 
 
 @router.post("/dispatch", status_code=status.HTTP_201_CREATED)
@@ -103,6 +111,26 @@ async def dispatch_ticket(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail="workspace binding not found for this device/project")
 
+    # assignments_active_binding_uniq：同 device + workspace 只允许一个活跃 attempt。
+    busy = (
+        await session.execute(
+            text(
+                "select 1 from control.assignments "
+                "where team_id = :t and device_id = :d and workspace_binding_id = :w "
+                "  and ticket_id <> :ticket "
+                f"  and state in {_ACTIVE_STATES_SQL} limit 1"
+            ),
+            {"t": str(team_id), "d": str(body.device_id),
+             "w": str(body.workspace_binding_id), "ticket": str(ticket_id)},
+        )
+    ).first()
+    if busy is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "device_workspace_busy",
+                    "reason": "device already has an active assignment in this workspace"},
+        )
+
     event_id = uuid4()
     await session.execute(
         text(
@@ -116,33 +144,41 @@ async def dispatch_ticket(
                              "workspace_binding_id": str(body.workspace_binding_id)}),
         },
     )
-    attempt_no = int(
-        (
-            await session.execute(
-                text(
-                    "select coalesce(max(attempt_no), 0) + 1 from control.assignments "
-                    "where team_id = :t and ticket_id = :id"
-                ),
-                {"t": str(team_id), "id": str(ticket_id)},
-            )
-        ).scalar()
-    )
+    counters = (
+        await session.execute(
+            text(
+                "select coalesce(max(attempt_no), 0) + 1, "
+                "       coalesce(max(lease_epoch), 0) + 1 "
+                "from control.assignments where team_id = :t and ticket_id = :id"
+            ),
+            {"t": str(team_id), "id": str(ticket_id)},
+        )
+    ).first()
+    attempt_no, lease_epoch = int(counters[0]), int(counters[1])
 
     assignment_id = uuid4()
-    await session.execute(
-        text(
-            "insert into control.assignments "
-            "(id, team_id, ticket_id, project_id, device_id, workspace_binding_id, "
-            " workspace_identity_hash, attempt_no, state, lease_epoch) "
-            "values (:id, :t, :ticket, :project, :device, :wb, :hash, :attempt, 'OFFERED', 1)"
-        ),
-        {
-            "id": str(assignment_id), "t": str(team_id), "ticket": str(ticket_id),
-            "project": str(project_id), "device": str(body.device_id),
-            "wb": str(body.workspace_binding_id), "hash": str(binding[0]),
-            "attempt": attempt_no,
-        },
-    )
+    try:
+        await session.execute(
+            text(
+                "insert into control.assignments "
+                "(id, team_id, ticket_id, project_id, device_id, workspace_binding_id, "
+                " workspace_identity_hash, attempt_no, state, lease_epoch) "
+                "values (:id, :t, :ticket, :project, :device, :wb, :hash, :attempt, "
+                "        'OFFERED', :epoch)"
+            ),
+            {
+                "id": str(assignment_id), "t": str(team_id), "ticket": str(ticket_id),
+                "project": str(project_id), "device": str(body.device_id),
+                "wb": str(body.workspace_binding_id), "hash": str(binding[0]),
+                "attempt": attempt_no, "epoch": lease_epoch,
+            },
+        )
+    except IntegrityError as exc:  # 并发下仍可能撞 active partial unique
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "device_workspace_busy", "reason": "partial unique conflict"},
+        ) from exc
     command_key = hashlib.sha256(f"{event_id}:offer".encode()).hexdigest()
     await session.execute(
         text(
@@ -175,6 +211,54 @@ async def dispatch_ticket(
     )
     await session.commit()
     return {
-        "assignment_id": str(assignment_id), "attempt_no": attempt_no, "lease_epoch": 1,
-        "command_key": command_key, "ticket_sequence": sequence, "reused": False,
+        "assignment_id": str(assignment_id), "attempt_no": attempt_no,
+        "lease_epoch": lease_epoch, "command_key": command_key,
+        "ticket_sequence": sequence, "reused": False,
     }
+
+
+@router.post("/retry", status_code=status.HTTP_201_CREATED)
+async def retry_ticket(
+    team_id: UUID,
+    ticket_id: UUID,
+    auth: AuthContext = Depends(require_team_role("admin")),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    """重排失败的 attempt：attempt_no+1、lease_epoch+1；effect unknown 拒绝。"""
+    await set_tenant_context(session, team_id, auth.user_id)
+    result = await retry_assignment(session, team_id=team_id, ticket_id=ticket_id)
+    if not result.get("ok"):
+        code = int(result.get("code") or 409)
+        http_status = {
+            404: status.HTTP_404_NOT_FOUND,
+            410: status.HTTP_410_GONE,
+        }.get(code, status.HTTP_409_CONFLICT)
+        raise HTTPException(
+            status_code=http_status,
+            detail={"code": "retry_blocked", "reason": result.get("detail")},
+        )
+    return result
+
+
+@router.post("/cancel")
+async def cancel_ticket_endpoint(
+    team_id: UUID,
+    ticket_id: UUID,
+    body: CancelRequest,
+    auth: AuthContext = Depends(require_team_role("admin")),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    """取消：未 claim 直接收口；在跑则发 cancel 命令并等 cancel_ack。"""
+    await set_tenant_context(session, team_id, auth.user_id)
+    result = await cancel_ticket_service(
+        session, team_id=team_id, ticket_id=ticket_id, reason=body.reason or ""
+    )
+    if not result.get("ok"):
+        code = int(result.get("code") or 409)
+        http_status = {404: status.HTTP_404_NOT_FOUND,
+                       410: status.HTTP_410_GONE}.get(code, status.HTTP_409_CONFLICT)
+        raise HTTPException(
+            status_code=http_status,
+            detail={"code": "cancel_blocked", "reason": result.get("detail")},
+        )
+    return result

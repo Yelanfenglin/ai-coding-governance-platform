@@ -41,6 +41,9 @@ python -m app.run
   补 `control.pairing_codes`，并修复 0001 漏掉的 `device_credentials` 授权。
 - `0003_assignment_lease_grants`：纯增量，补 `control_api` 对 `assignment_leases`
   的读写授权（claim 写 execution lease 需要；0001 只授权给了 dispatcher）。
+- `0004_org_team_grants`：纯增量，补 `organizations` / `teams` 的写权限。
+  这两张表是在 `59bbba1` 之后才加进 0001 的 GRANT 的，已执行 0001 的库不会重跑——
+  `verify_grants_matrix.sql` 就是为抓这类「改了已发布迁移却没加增量」而加的。
 - 容器里由 compose 把 `infra/control` 只读挂载到 `/srv/infra/control`；0002 优先复用
   `CONTROL_SCHEMA_SQL` 同目录，找不到再按仓库路径推导（容器内没有仓库路径）。
 
@@ -220,10 +223,39 @@ python -m app.run
   （临时开闸 → dispatch/重复 dispatch/补偿 offer/旧 epoch/claim/重复 claim/ack 序号 →
   关闸 409 → 恢复）。
 
+## 重排与旧 epoch 拒绝（D5-4 第一批）
+
+- `POST /api/v1/teams/{team_id}/tickets/{ticket_id}/retry`（`admin`）：只允许
+  `FAILED` / `INTERRUPTED` 的 attempt 重排；新 attempt **`attempt_no+1` 且
+  `lease_epoch+1`**，状态回到 `OFFERED` 并新建 offer command。
+- `effect_status='unknown'` 时**禁止自动重派**（409，需人工对账）；
+  `OFFERED/CLAIMED/RUNNING/INTERRUPTED/RECONCILING` 的 attempt 不能重排。
+- 旧 attempt 的 `claim` 直接 409（状态不再是 OFFERED）；旧 epoch 的 `ack` 也被拒
+  （只接受 `lease_epoch` 匹配且状态为 CLAIMED/RUNNING 的上报）。
+- dispatch 侧补了 `assignments_active_binding_uniq` 的语义：同 device + workspace
+  已有活跃 attempt 时返回 **409 `device_workspace_busy`**，并在并发撞索引时兜底。
+- 可复现负测：`PYTHONPATH=output/wsdeps python scripts/verify_d5_retry.py`（9 项）。
+
+## 取消与租约对账（D5-4 第二批）
+
+- `POST /api/v1/teams/{team_id}/tickets/{ticket_id}/cancel`（`admin`）：
+  - `QUEUED`/`BLOCKED` 且无活跃 attempt → ticket 直接 `CANCELLED`；
+  - attempt 还没 claim（`OFFERED`/`INTERRUPTED`/`RECONCILING`）→ assignment + ticket
+    一起 `CANCELLED`，**不发命令**；
+  - 已 `CLAIMED`/`RUNNING` → assignment 置 `INTERRUPTED`、发 `cancel` 命令、ticket 进
+    `CANCELLING`，等 daemon `cancel_ack` 再收口——服务端不单方面宣告「已停」。
+- WSS `cancel_ack`：CAS（epoch 匹配且状态为 `INTERRUPTED`/`RUNNING`/`CLAIMED`）→
+  assignment/ticket `CANCELLED`、cancel 命令 acked、追加 `ticket.cancelled`。
+- `python -m app.reconcile --once`：扫描过期 execution lease，把 assignment/ticket 置
+  `INTERRUPTED`、删除租约、追加 `ticket.assignment_interrupted`。**不自动重排**：
+  `effect_status='unknown'` 必须人工对账，自动重派会重复副作用。
+- 注意 `assignments` 表没有 `updated_at` 列（只有 `created_at/claimed_at/finished_at`），
+  状态更新不要带它。
+- 可复现负测：`PYTHONPATH=output/wsdeps python scripts/verify_d5_cancel.py`（9 项）。
+
 ## 仍需后续补的
 
 - `control_api_app` 的占位密码、Prompt 占位密钥都不能用于生产。
 - `decrypt_prompt` 已实现但尚无调用方，D6 派工时由 dispatcher 使用。
-- D5-4：取消（cancel）命令、assignment 失败/重排（attempt_no+1 且 lease_epoch+1）、对账。
 - D6：本机 daemon 的 managed 模式（fsync journal → claim → run_once + 对账），
-  `decrypt_prompt` 随 offer 下发。
+  `decrypt_prompt` 随 offer 下发；daemon 侧的 cancel/重连/事件重放。

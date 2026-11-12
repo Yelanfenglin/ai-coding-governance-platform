@@ -20,7 +20,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from sqlalchemy import text
 
 from .db import SessionLocal, set_app_role
-from .dispatch_service import ack_events, claim_assignment, pending_offers
+from .dispatch_service import ack_events, cancel_ack, claim_assignment, pending_offers
 from .pop import (
     CONNECT_TIMEOUT_SECONDS,
     NONCE_TTL_SECONDS,
@@ -186,6 +186,7 @@ async def device_socket(ws: WebSocket) -> None:
                             session,
                             device_id=device_id,
                             assignment_id=str(message.get("assignment_id") or ""),
+                            lease_epoch=int(message.get("lease_epoch") or 0),
                             events=events if isinstance(events, list) else [],
                         )
                 except (ValueError, TypeError):
@@ -194,6 +195,25 @@ async def device_socket(ws: WebSocket) -> None:
                     await ws.send_json(
                         {"type": "ack_ack", "ticket_sequences": result["ticket_sequences"]}
                     )
+                else:
+                    await ws.send_json(
+                        {"type": "error", "code": result.get("code"),
+                         "detail": result.get("detail")}
+                    )
+            elif kind == "cancel_ack":
+                try:
+                    async with SessionLocal() as session:
+                        await set_app_role(session)
+                        result = await cancel_ack(
+                            session,
+                            device_id=device_id,
+                            assignment_id=str(message.get("assignment_id") or ""),
+                            lease_epoch=int(message.get("lease_epoch") or 0),
+                        )
+                except (ValueError, TypeError):
+                    result = {"ok": False, "code": 4400, "detail": "malformed cancel_ack"}
+                if result.get("ok"):
+                    await ws.send_json({"type": "cancel_ack", **result})
                 else:
                     await ws.send_json(
                         {"type": "error", "code": result.get("code"),

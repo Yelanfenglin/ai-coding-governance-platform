@@ -152,7 +152,7 @@ def test_dispatch_creates_event_command_and_assignment(monkeypatch) -> None:
             ("QUEUED", "inline", uuid4()),
         "select id, attempt_no, lease_epoch, state from control.assignments": None,
         "select workspace_identity_hash from control.workspace_bindings": ("hash-1",),
-        "coalesce(max(attempt_no), 0) + 1": _Result(scalar=1),
+        "coalesce(max(attempt_no), 0) + 1,": _Result(row=(1, 1)),
     })
     result = _run(session)
     assert result["reused"] is False and result["attempt_no"] == 1

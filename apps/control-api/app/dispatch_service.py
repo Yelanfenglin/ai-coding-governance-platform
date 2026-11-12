@@ -9,7 +9,9 @@
 
 from __future__ import annotations
 
-from uuid import UUID
+import hashlib
+import json
+from uuid import UUID, uuid4
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,6 +21,9 @@ from .events import append_ticket_event, ensure_stream_cursor
 
 ACTIVE_STATES = ("OFFERED", "CLAIMED", "RUNNING", "INTERRUPTED", "RECONCILING")
 CLAIMED_STATES = ("CLAIMED", "RUNNING")
+RETRYABLE_STATES = ("FAILED", "INTERRUPTED")
+EXECUTING_STATES = ("CLAIMED", "RUNNING")
+TERMINAL_TICKET = ("COMPLETED", "CANCELLED", "FAILED")
 
 
 async def team_for_device(session: AsyncSession, device_id: UUID | str) -> UUID | None:
@@ -130,8 +135,13 @@ async def claim_assignment(
 
 async def ack_events(
     session: AsyncSession, *, device_id: UUID | str, assignment_id: UUID | str,
-    events: list[dict[str, object]],
+    lease_epoch: int, events: list[dict[str, object]],
 ) -> dict[str, object]:
+    """只接受**当前活跃 attempt 且 epoch 匹配**的上报。
+
+    旧 attempt 的 ack 必须拒绝：重排后旧 assignment 已 FAILED/INTERRUPTED，
+    否则 daemon 的迟到事件会污染新 attempt 的序号。
+    """
     team_id = await team_for_device(session, device_id)
     if team_id is None:
         return {"ok": False, "code": 4403, "detail": "device has no active team grant"}
@@ -140,13 +150,16 @@ async def ack_events(
         await session.execute(
             text(
                 "select ticket_id from control.assignments "
-                "where id = :a and team_id = :t and device_id = :d"
+                "where id = :a and team_id = :t and device_id = :d "
+                "  and lease_epoch = :e and state in ('CLAIMED', 'RUNNING')"
             ),
-            {"a": str(assignment_id), "t": str(team_id), "d": str(device_id)},
+            {"a": str(assignment_id), "t": str(team_id), "d": str(device_id),
+             "e": int(lease_epoch)},
         )
     ).first()
     if row is None:
-        return {"ok": False, "code": 4403, "detail": "assignment not found for this device"}
+        return {"ok": False, "code": 409,
+                "detail": "stale lease epoch or assignment is not active"}
     ticket_id = row[0]
 
     await session.execute(
@@ -173,6 +186,324 @@ async def ack_events(
         )
     await session.commit()
     return {"ok": True, "ticket_sequences": sequences}
+
+
+async def retry_assignment(
+    session: AsyncSession, *, team_id: UUID | str, ticket_id: UUID | str
+) -> dict[str, object]:
+    """重排：只允许 FAILED / INTERRUPTED，且 effect_status 不为 unknown。
+
+    新 attempt 必须同时递增 attempt_no 和 lease_epoch；旧 epoch 的 claim/ack 随旧
+    assignment 状态失效而被拒。effect_status='unknown' 表示副作用未确认，禁止自动重派。
+    """
+    gate = await evaluate_dispatch_gate(session)
+    if not gate.allowed:
+        return {"ok": False, "code": 409, "detail": f"dispatch gate closed: {gate.reason}"}
+
+    ticket = (
+        await session.execute(
+            text(
+                "select status, prompt_storage, project_id from control.tickets "
+                "where id = :id and team_id = :t"
+            ),
+            {"id": str(ticket_id), "t": str(team_id)},
+        )
+    ).first()
+    if ticket is None:
+        return {"ok": False, "code": 404, "detail": "ticket not found"}
+    if str(ticket[1]) == "purged":
+        return {"ok": False, "code": 410, "detail": "prompt purged"}
+    project_id = ticket[2]
+
+    latest = (
+        await session.execute(
+            text(
+                "select id, attempt_no, lease_epoch, state, effect_status, device_id, "
+                "       workspace_binding_id, workspace_identity_hash "
+                "from control.assignments where team_id = :t and ticket_id = :ticket "
+                "order by attempt_no desc limit 1"
+            ),
+            {"t": str(team_id), "ticket": str(ticket_id)},
+        )
+    ).first()
+    if latest is None:
+        return {"ok": False, "code": 409, "detail": "no previous attempt to retry"}
+    state, effect = str(latest[3]), str(latest[4])
+    if state not in RETRYABLE_STATES:
+        return {"ok": False, "code": 409, "detail": f"attempt is {state}, not retryable"}
+    if effect == "unknown":
+        return {"ok": False, "code": 409,
+                "detail": "effect status unknown; manual reconcile required"}
+
+    attempt_no = int(latest[1]) + 1
+    lease_epoch = int(latest[2]) + 1
+    device_id, binding_id, identity_hash = latest[5], latest[6], latest[7]
+
+    event_id = uuid4()
+    await session.execute(
+        text(
+            "insert into control.domain_events "
+            "(event_id, team_id, event_type, aggregate_type, aggregate_id, payload) "
+            "values (:e, :t, 'ticket.assignment_retry_requested', 'ticket', :a, "
+            "        cast(:p as jsonb))"
+        ),
+        {
+            "e": str(event_id), "t": str(team_id), "a": str(ticket_id),
+            "p": json.dumps({"ticket_id": str(ticket_id), "attempt_no": attempt_no,
+                             "lease_epoch": lease_epoch, "previous_state": state}),
+        },
+    )
+    assignment_id = uuid4()
+    await session.execute(
+        text(
+            "insert into control.assignments "
+            "(id, team_id, ticket_id, project_id, device_id, workspace_binding_id, "
+            " workspace_identity_hash, attempt_no, state, lease_epoch) "
+            "values (:id, :t, :ticket, :project, :device, :wb, :hash, :attempt, "
+            "        'OFFERED', :epoch)"
+        ),
+        {
+            "id": str(assignment_id), "t": str(team_id), "ticket": str(ticket_id),
+            "project": str(project_id), "device": str(device_id),
+            "wb": str(binding_id), "hash": identity_hash,
+            "attempt": attempt_no, "epoch": lease_epoch,
+        },
+    )
+    command_key = hashlib.sha256(f"{event_id}:offer".encode()).hexdigest()
+    await session.execute(
+        text(
+            "insert into control.dispatch_commands "
+            "(team_id, assignment_id, device_id, command_key, source_event_id, kind, state, "
+            " expires_at) "
+            "values (:t, :a, :d, :k, :e, 'offer', 'pending', now() + interval '5 minutes')"
+        ),
+        {"t": str(team_id), "a": str(assignment_id), "d": str(device_id),
+         "k": command_key, "e": str(event_id)},
+    )
+    await session.execute(
+        text(
+            "update control.tickets set status = 'DISPATCHING', updated_at = now() "
+            "where id = :id and team_id = :t"
+        ),
+        {"id": str(ticket_id), "t": str(team_id)},
+    )
+    await ensure_stream_cursor(session, ticket_id)
+    sequence = await append_ticket_event(
+        session,
+        team_id=team_id,
+        ticket_id=ticket_id,
+        event_type="ticket.assignment_retried",
+        payload={"assignment_id": str(assignment_id), "attempt_no": attempt_no,
+                 "lease_epoch": lease_epoch, "previous_state": state},
+        assignment_id=assignment_id,
+    )
+    await session.commit()
+    return {
+        "ok": True, "assignment_id": str(assignment_id), "attempt_no": attempt_no,
+        "lease_epoch": lease_epoch, "ticket_sequence": sequence,
+    }
+
+
+async def cancel_ticket(
+    session: AsyncSession, *, team_id: UUID | str, ticket_id: UUID | str, reason: str = ""
+) -> dict[str, object]:
+    """取消工单。
+
+    - 无活跃 attempt：ticket 直接 CANCELLED；
+    - attempt 还未 claim（OFFERED 等）：assignment + ticket 一起 CANCELLED，不发命令；
+    - 已 CLAIMED/RUNNING：assignment 置 INTERRUPTED、发 cancel 命令、ticket CANCELLING，
+      等 daemon cancel_ack 再收口（避免服务端单方面宣告已停）。
+    """
+    ticket = (
+        await session.execute(
+            text(
+                "select status, prompt_storage from control.tickets "
+                "where id = :id and team_id = :t"
+            ),
+            {"id": str(ticket_id), "t": str(team_id)},
+        )
+    ).first()
+    if ticket is None:
+        return {"ok": False, "code": 404, "detail": "ticket not found"}
+    status = str(ticket[0])
+    if status in TERMINAL_TICKET:
+        return {"ok": False, "code": 409, "detail": f"ticket is already {status}"}
+
+    latest = (
+        await session.execute(
+            text(
+                "select id, state, lease_epoch, device_id from control.assignments "
+                "where team_id = :t and ticket_id = :ticket "
+                "  and state in ('OFFERED','CLAIMED','RUNNING','INTERRUPTED','RECONCILING') "
+                "order by attempt_no desc limit 1"
+            ),
+            {"t": str(team_id), "ticket": str(ticket_id)},
+        )
+    ).first()
+
+    if latest is None:
+        await session.execute(
+            text(
+                "update control.tickets set status = 'CANCELLED', updated_at = now() "
+                "where id = :id and team_id = :t and status in ('QUEUED', 'BLOCKED')"
+            ),
+            {"id": str(ticket_id), "t": str(team_id)},
+        )
+        await ensure_stream_cursor(session, ticket_id)
+        await append_ticket_event(
+            session, team_id=team_id, ticket_id=ticket_id,
+            event_type="ticket.cancelled", payload={"reason": reason or "cancelled"},
+        )
+        await session.commit()
+        return {"ok": True, "cancelled": True, "command": None,
+                "ticket_status": "CANCELLED"}
+
+    assignment_id, state, epoch, device_id = latest[0], str(latest[1]), int(latest[2]), latest[3]
+
+    if state in EXECUTING_STATES:
+        changed = (
+            await session.execute(
+                text(
+                    # assignments 没有 updated_at 列（只有 created_at/claimed_at/finished_at）
+                    "update control.assignments set state = 'INTERRUPTED' "
+                    "where id = :a and state in ('CLAIMED', 'RUNNING') returning id"
+                ),
+                {"a": str(assignment_id)},
+            )
+        ).first()
+        if changed is None:
+            return {"ok": False, "code": 409, "detail": "assignment state changed concurrently"}
+
+        event_id = uuid4()
+        await session.execute(
+            text(
+                "insert into control.domain_events "
+                "(event_id, team_id, event_type, aggregate_type, aggregate_id, payload) "
+                "values (:e, :t, 'ticket.cancel_requested', 'ticket', :a, cast(:p as jsonb))"
+            ),
+            {"e": str(event_id), "t": str(team_id), "a": str(ticket_id),
+             "p": json.dumps({"ticket_id": str(ticket_id), "assignment_id": str(assignment_id),
+                              "reason": reason or "cancelled"})},
+        )
+        command_key = hashlib.sha256(f"{event_id}:cancel".encode()).hexdigest()
+        await session.execute(
+            text(
+                "insert into control.dispatch_commands "
+                "(team_id, assignment_id, device_id, command_key, source_event_id, kind, state, "
+                " expires_at) "
+                "values (:t, :a, :d, :k, :e, :kind, 'pending', now() + interval '5 minutes')"
+            ),
+            {"t": str(team_id), "a": str(assignment_id), "d": str(device_id),
+             "k": command_key, "e": str(event_id), "kind": "cancel"},
+        )
+        await session.execute(
+            text(
+                "update control.tickets set status = 'CANCELLING', updated_at = now() "
+                "where id = :id and team_id = :t"
+            ),
+            {"id": str(ticket_id), "t": str(team_id)},
+        )
+        await ensure_stream_cursor(session, ticket_id)
+        await append_ticket_event(
+            session, team_id=team_id, ticket_id=ticket_id,
+            event_type="ticket.cancel_requested",
+            payload={"assignment_id": str(assignment_id), "lease_epoch": epoch,
+                     "reason": reason or "cancelled"},
+            assignment_id=assignment_id,
+        )
+        await session.commit()
+        return {"ok": True, "cancelled": False, "command": "cancel",
+                "ticket_status": "CANCELLING", "assignment_id": str(assignment_id),
+                "lease_epoch": epoch}
+
+    changed = (
+        await session.execute(
+            text(
+                "update control.assignments set state = 'CANCELLED', finished_at = now() "
+                "where id = :a and state in ('OFFERED', 'INTERRUPTED', 'RECONCILING') "
+                "returning id"
+            ),
+            {"a": str(assignment_id)},
+        )
+    ).first()
+    if changed is None:
+        return {"ok": False, "code": 409, "detail": "assignment state changed concurrently"}
+    await session.execute(
+        text(
+            "update control.tickets set status = 'CANCELLED', updated_at = now() "
+            "where id = :id and team_id = :t"
+        ),
+        {"id": str(ticket_id), "t": str(team_id)},
+    )
+    await ensure_stream_cursor(session, ticket_id)
+    await append_ticket_event(
+        session, team_id=team_id, ticket_id=ticket_id,
+        event_type="ticket.cancelled",
+        payload={"assignment_id": str(assignment_id), "reason": reason or "cancelled"},
+        assignment_id=assignment_id,
+    )
+    await session.commit()
+    return {"ok": True, "cancelled": True, "command": None, "ticket_status": "CANCELLED"}
+
+
+async def cancel_ack(
+    session: AsyncSession, *, device_id: UUID | str, assignment_id: UUID | str,
+    lease_epoch: int,
+) -> dict[str, object]:
+    """daemon 确认已停止：assignment/ticket 收口为 CANCELLED，cancel 命令置 acked。"""
+    team_id = await team_for_device(session, device_id)
+    if team_id is None:
+        return {"ok": False, "code": 4403, "detail": "device has no active team grant"}
+    await bind_team(session, team_id)
+    row = (
+        await session.execute(
+            text(
+                "select ticket_id, state, lease_epoch from control.assignments "
+                "where id = :a and team_id = :t and device_id = :d and lease_epoch = :e "
+                "  and state in ('INTERRUPTED', 'RUNNING', 'CLAIMED')"
+            ),
+            {"a": str(assignment_id), "t": str(team_id), "d": str(device_id),
+             "e": int(lease_epoch)},
+        )
+    ).first()
+    if row is None:
+        return {"ok": False, "code": 409, "detail": "stale lease epoch or nothing to cancel"}
+    ticket_id = row[0]
+
+    changed = (
+        await session.execute(
+            text(
+                "update control.assignments set state = 'CANCELLED', finished_at = now() "
+                "where id = :a and state in ('INTERRUPTED', 'RUNNING', 'CLAIMED') returning id"
+            ),
+            {"a": str(assignment_id)},
+        )
+    ).first()
+    if changed is None:
+        return {"ok": False, "code": 409, "detail": "assignment state changed concurrently"}
+    await session.execute(
+        text(
+            "update control.tickets set status = 'CANCELLED', updated_at = now() "
+            "where id = :id and team_id = :t"
+        ),
+        {"id": str(ticket_id), "t": str(team_id)},
+    )
+    await session.execute(
+        text(
+            "update control.dispatch_commands set state = 'acked', ack_at = now() "
+            "where assignment_id = :a and kind = 'cancel' and state in ('pending', 'sent')"
+        ),
+        {"a": str(assignment_id)},
+    )
+    await ensure_stream_cursor(session, ticket_id)
+    sequence = await append_ticket_event(
+        session, team_id=team_id, ticket_id=ticket_id,
+        event_type="ticket.cancelled",
+        payload={"assignment_id": str(assignment_id), "lease_epoch": int(lease_epoch)},
+        assignment_id=assignment_id,
+    )
+    await session.commit()
+    return {"ok": True, "ticket_id": str(ticket_id), "ticket_sequence": sequence}
 
 
 async def pending_offers(session: AsyncSession, *, device_id: UUID | str) -> list[dict[str, object]]:
