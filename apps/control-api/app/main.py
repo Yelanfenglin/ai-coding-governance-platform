@@ -8,6 +8,7 @@ from sqlalchemy import text
 from .db import SessionLocal, app_role_state, engine, set_app_role
 from .dispatch_gate import evaluate_dispatch_gate
 from .routes.auth import router as auth_router
+from .routes.projects import router as projects_router
 from .routes.teams import router as teams_router
 from .settings import settings
 
@@ -21,6 +22,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="Control API", version="0.1.0", lifespan=lifespan)
 app.include_router(auth_router)
 app.include_router(teams_router)
+app.include_router(projects_router)
 
 
 @app.get("/health/live")

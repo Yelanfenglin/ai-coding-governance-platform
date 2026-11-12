@@ -94,7 +94,21 @@ python -m app.run
   compose 里 `CONTROL_EXPECTED_INCARNATION` 目前为空，D6 接入前必须填。
 - 端点尚未接入：D6 在 offer/claim 入口调用 `assert_dispatch_allowed`。
 
+## D4 第一批：项目端点
+
+- `POST /api/v1/teams/{team_id}/projects`（`admin`）：按 `(team_id, slug)` 自然键幂等，
+  首次 201、重复提交 200 且返回同一个 id，不会建第二行。
+- `GET /api/v1/teams/{team_id}/projects`（`member`）：显式按 `team_id` 过滤。
+- **`projects` 表没有 RLS**（只有 tickets / assignments / ticket_events / artifacts /
+  audit_events 开了 FORCE RLS），所以每条 SQL 都必须带 `team_id`，不能指望租户上下文兜底。
+  `scripts/verify_projects.py` 里的「Team B 列表只含 beta、看不到 Team A 的 alpha」
+  就是这条约束的回归测试；`tests/test_projects.py` 也断言了 SQL 里必须有 `team_id = :t`。
+- 可复现负测：`python scripts/verify_projects.py`（401 / 403 / 201 / 幂等 200 /
+  跨团队 404 / 无跨团队泄露），临时 fixture 在 finally 里清理。
+
 ## 仍需后续补的
 
 - `control_api_app` 的占位密码不能用于生产。
-- D4：projects / conversations / tickets + 幂等键 + Prompt 三态。
+- conversations / tickets 端点、Prompt 三态（inline 加密、artifact 的
+  staging→active 与预分配 ID、purged 返回 410）、ticket 幂等键与 `ticket_sequence` 游标。
+- D6：在 offer/claim 入口调用 `assert_dispatch_allowed`。
