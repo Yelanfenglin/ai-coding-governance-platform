@@ -257,5 +257,10 @@ python -m app.run
 
 - `control_api_app` 的占位密码、Prompt 占位密钥都不能用于生产。
 - `decrypt_prompt` 已实现但尚无调用方，D6 派工时由 dispatcher 使用。
-- D6：本机 daemon 的 managed 模式（fsync journal → claim → run_once + 对账），
-  `decrypt_prompt` 随 offer 下发；daemon 侧的 cancel/重连/事件重放。
+- **D6 第一步已落地**：`apps/agent-runtime/app/daemon/{config,journal,executor}.py`。
+  journal 先 fsync 再允许 claim、只落 prompt_hash（白名单字段，绝不写明文）；
+  executor 复用 `cli.build_parser` + `cli.run_once`，不重写执行循环；
+  重复 offer 由 journal 幂等挡掉。11 个本地单测。
+- D6 第二步：`ws_client`（challenge/PoP → claim → 事件 ack → cancel）、
+  `decrypt_prompt` 随 offer 下发、一条端到端
+  （pair → dispatch → offer → claim → run_once → event → ack → final）。
