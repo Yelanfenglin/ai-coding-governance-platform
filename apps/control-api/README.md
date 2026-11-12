@@ -128,10 +128,29 @@ python -m app.run
 不能先做半个。DDL 里的 `(team_id, owner_id, idempotency_key)` 唯一约束已就位，
 幂等逻辑随 `POST /tickets` 一起落地。
 
+## Prompt 三态（已落地）
+
+- `app/crypto.py`：AES-GCM、12B 随机 nonce、`prompt_hash`；密钥缺失 / 版本不符 /
+  密文篡改一律 `PromptCipherError`，**不回退明文**。密钥来自 `CONTROL_PROMPT_KEY`
+  （base64url 32B）；compose 默认给本地全零占位值，生产必须由密钥管理覆盖。
+- `POST /api/v1/teams/{team_id}/projects/{project_id}/tickets`：
+  - `mode=inline`：加密写 `prompt_ciphertext / prompt_nonce / prompt_key_version`，
+    `prompt_hash = sha256(明文)`，`prompt_expires_at = now() + 30d`（绝对上限）。
+  - `mode=artifact`：`prompt_artifact_ref` 必须指向 **active** 工件。
+    `POST /artifacts` 预分配 ID 落 `staging`，`POST /artifacts/{id}/activate` 做 CAS 激活；
+    staging 既不能建票，也不能派工（transitions 409）。
+  - `(team_id, owner_id, idempotency_key)` 幂等：重放 200 且同一个 id；
+    同键不同 `request_hash` 返回 409。
+  - 工单、`event_stream_cursors` 行、`ticket.created` 事件**同事务**提交，序号从 1 开始。
+  - `purged` 工单的派工类流转返回 410（上一批已实现）。
+- 可复现负测：`python scripts/verify_d4_prompts.py`（12 项，含 staging 拒建票/拒派工、
+  幂等重放、跨团队 404、inline 首事件 seq=1）。
+
 ## 仍需后续补的
 
-- `control_api_app` 的占位密码不能用于生产。
-- Prompt 三态（inline AES-GCM、artifact 的 staging→active + 预分配 ID + 可延迟 FK、
-  purged 410）+ `POST /tickets` 幂等键 `(team_id, owner_id, idempotency_key)`；
-  需要新增 `cryptography` 依赖，单独一批。
-- D6：在 offer/claim 入口调用 `assert_dispatch_allowed`。
+- `control_api_app` 的占位密码、Prompt 占位密钥都不能用于生产。
+- **交付后 7 天清除**尚未实现：目前只有 30 天绝对上限，没有把 inline/artifact
+  转成 `purged` 的清理任务（方案 §3.1 / §5）。
+- `decrypt_prompt` 已实现但尚无调用方，D6 派工时由 dispatcher 使用。
+- D6：offer/claim 调 `assert_dispatch_allowed`，并把
+  `CONTROL_EXPECTED_INCARNATION` 设为 `cluster_meta.incarnation_id`。

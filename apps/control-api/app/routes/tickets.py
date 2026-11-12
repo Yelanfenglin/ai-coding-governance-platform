@@ -1,12 +1,15 @@
 from __future__ import annotations
 
-from uuid import UUID
+from typing import Literal
+from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..crypto import PromptCipherError, encrypt_prompt
+from ..crypto import prompt_hash as digest_prompt
 from ..db import get_session, set_tenant_context
 from ..deps import AuthContext, require_team_role
 from ..events import (
@@ -23,6 +26,19 @@ list_router = APIRouter(
 item_router = APIRouter(prefix="/api/v1/teams/{team_id}/tickets", tags=["tickets"])
 
 
+class TicketCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    conversation_id: UUID
+    idempotency_key: str = Field(min_length=1, max_length=200)
+    request_hash: str = Field(min_length=1, max_length=200)
+    policy_version: str = Field(min_length=1, max_length=64)
+    mode: Literal["inline", "artifact"] = "inline"
+    prompt: str | None = Field(default=None, max_length=200_000)
+    prompt_artifact_ref: UUID | None = None
+    prompt_hash: str | None = Field(default=None, max_length=128)
+    prompt_class: Literal["internal", "sensitive", "secret"] = "sensitive"
+
+
 class TransitionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     to: str = Field(min_length=1, max_length=32)
@@ -31,6 +47,119 @@ class TransitionRequest(BaseModel):
 
 def _stamp(value: object) -> str:
     return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+
+@list_router.post("", status_code=status.HTTP_201_CREATED)
+async def create_ticket(
+    team_id: UUID,
+    project_id: UUID,
+    body: TicketCreate,
+    response: Response,
+    auth: AuthContext = Depends(require_team_role("member")),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    """建票：Prompt 三态的 inline / artifact 两条路径 + 幂等键 + 首事件。
+
+    inline 用 AES-GCM 加密，密钥缺失时 fail-closed（503，不回退明文）；
+    artifact 要求工件已 active，staging 工件不允许用于建票。
+    工单、cursor 行、ticket.created 事件都在同一事务提交。
+    """
+    await set_tenant_context(session, team_id, auth.user_id)
+
+    existing = (
+        await session.execute(
+            text(
+                "select id, request_hash from control.tickets "
+                "where team_id = :t and owner_id = :u and idempotency_key = :k"
+            ),
+            {"t": str(team_id), "u": str(auth.user_id), "k": body.idempotency_key},
+        )
+    ).first()
+    if existing is not None:
+        if str(existing[1]) != body.request_hash:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                detail="idempotency key reused with a different request")
+        response.status_code = status.HTTP_200_OK
+        return {"id": str(existing[0]), "idempotent": True}
+
+    conversation = (
+        await session.execute(
+            text(
+                "select id from control.conversations "
+                "where id = :c and project_id = :p and team_id = :t"
+            ),
+            {"c": str(body.conversation_id), "p": str(project_id), "t": str(team_id)},
+        )
+    ).first()
+    if conversation is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail="conversation not found in this project/team")
+
+    ciphertext: bytes | None = None
+    nonce: bytes | None = None
+    key_version: int | None = None
+    artifact_ref: UUID | None = None
+    if body.mode == "inline":
+        if not body.prompt:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                detail="prompt is required for inline mode")
+        try:
+            ciphertext, nonce, key_version = encrypt_prompt(body.prompt)
+        except PromptCipherError as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                                detail="prompt encryption unavailable") from exc
+        p_hash = digest_prompt(body.prompt)
+        storage = "inline"
+    else:
+        if body.prompt_artifact_ref is None or not body.prompt_hash:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                detail="prompt_artifact_ref and prompt_hash are required")
+        artifact = (
+            await session.execute(
+                text("select state from control.artifacts where id = :a and team_id = :t"),
+                {"a": str(body.prompt_artifact_ref), "t": str(team_id)},
+            )
+        ).first()
+        if artifact is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="artifact not found")
+        if str(artifact[0]) != "active":
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                detail="prompt artifact is not active")
+        artifact_ref = body.prompt_artifact_ref
+        p_hash = body.prompt_hash
+        storage = "artifact"
+
+    ticket_id = uuid4()
+    await session.execute(
+        text(
+            "insert into control.tickets "
+            "(id, team_id, project_id, conversation_id, owner_id, status, "
+            " prompt_storage, prompt_ciphertext, prompt_nonce, prompt_key_version, "
+            " prompt_artifact_ref, prompt_hash, prompt_expires_at, prompt_class, "
+            " policy_version, idempotency_key, request_hash) "
+            "values (:id, :t, :p, :c, :u, 'QUEUED', "
+            "        :storage, :ct, :nonce, :kver, :ref, :hash, "
+            "        now() + interval '30 days', :class, :policy, :idem, :req)"
+        ),
+        {
+            "id": str(ticket_id), "t": str(team_id), "p": str(project_id),
+            "c": str(body.conversation_id), "u": str(auth.user_id),
+            "storage": storage, "ct": ciphertext, "nonce": nonce, "kver": key_version,
+            "ref": str(artifact_ref) if artifact_ref else None, "hash": p_hash,
+            "class": body.prompt_class, "policy": body.policy_version,
+            "idem": body.idempotency_key, "req": body.request_hash,
+        },
+    )
+    await ensure_stream_cursor(session, ticket_id)
+    sequence = await append_ticket_event(
+        session, team_id=team_id, ticket_id=ticket_id, event_type="ticket.created",
+        payload={"project_id": str(project_id), "prompt_storage": storage},
+    )
+    await session.commit()
+    return {
+        "id": str(ticket_id), "status": "QUEUED", "prompt_storage": storage,
+        "prompt_hash": p_hash, "ticket_sequence": sequence, "idempotent": False,
+    }
 
 
 @list_router.get("")
@@ -129,7 +258,7 @@ async def transition_ticket(
     row = (
         await session.execute(
             text(
-                "select status, prompt_storage from control.tickets "
+                "select status, prompt_storage, prompt_artifact_ref from control.tickets "
                 "where id = :id and team_id = :t"
             ),
             {"id": str(ticket_id), "t": str(team_id)},
@@ -138,10 +267,22 @@ async def transition_ticket(
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="ticket not found")
     current, storage = str(row[0]), str(row[1])
+    artifact_ref = row[2] if len(row) > 2 else None
     target = body.to.upper()
 
     if storage == "purged" and target in DISPATCH_STATES:
         raise HTTPException(status_code=status.HTTP_410_GONE, detail="prompt purged")
+    # staging 工件不可派工（§3.1）：即便建票时被挡住，历史数据也要在这里挡一次。
+    if storage == "artifact" and artifact_ref is not None and target in DISPATCH_STATES:
+        artifact_state = (
+            await session.execute(
+                text("select state from control.artifacts where id = :a and team_id = :t"),
+                {"a": str(artifact_ref), "t": str(team_id)},
+            )
+        ).scalar()
+        if artifact_state != "active":
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                detail="prompt artifact is not active")
     if not is_valid_transition(current, target):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="illegal transition")
 

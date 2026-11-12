@@ -116,6 +116,10 @@ services:
       CONTROL_DATABASE_URL: postgresql+psycopg://rag:${POSTGRES_PASSWORD}@postgres:5432/control
       CONTROL_APP_DATABASE_URL: postgresql+psycopg://control_api_app:${CONTROL_APP_PASSWORD:-control-local-dev}@postgres:5432/control
       CONTROL_EXPECTED_INCARNATION: ${CONTROL_EXPECTED_INCARNATION:-}
+      # Prompt 加密：本地开发用全零占位密钥（base64url 32B）。
+      # 生产必须由密钥管理覆盖；留空时 inline 建票会 fail-closed，不回退明文。
+      CONTROL_PROMPT_KEY: ${CONTROL_PROMPT_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA}
+      CONTROL_PROMPT_KEY_VERSION: ${CONTROL_PROMPT_KEY_VERSION:-1}
       # DDL 唯一来源，由只读挂载提供，镜像内不复制第二份。
       CONTROL_SCHEMA_SQL: /srv/infra/control/schema-a0a.sql
       CONTROL_HOST: 0.0.0.0
