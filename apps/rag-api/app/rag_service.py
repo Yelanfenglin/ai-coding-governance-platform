@@ -1022,7 +1022,9 @@ class RagQueryService:
         )
 
     @observed("rag.context", "RETRIEVER")
-    async def context(self, document_id: UUID, chunk_id: UUID) -> ChunkContext:
+    async def context(
+        self, document_id: UUID, chunk_id: UUID, *, team_id: str = "legacy"
+    ) -> ChunkContext:
         async with self._repo_scope() as repo:
             canonical = await repo.get_context(document_id, chunk_id)
             document = None
@@ -1042,6 +1044,8 @@ class RagQueryService:
         try:
             actual_document_id = _as_uuid(_get(chunk, "document_id"))
             if actual_document_id != document_id:
+                raise RagNotFoundError("chunk context was not found")
+            if document is not None and getattr(document, "team_id", "legacy") != team_id:
                 raise RagNotFoundError("chunk context was not found")
             return ChunkContext(
                 chunk_id=_as_uuid(_get(chunk, "id", "chunk_id")),

@@ -87,6 +87,7 @@ class DocumentSubmitCommand:
 class DocumentFilters:
     product: str | None = None
     version: str | None = None
+    team_id: str | None = None
     current: bool | None = None
 
     def __post_init__(self) -> None:
@@ -302,8 +303,10 @@ class DocumentService:
         except Exception:
             return
 
-    async def status(self, document_id: UUID) -> DocumentStatusResponse:
-        document = await self._get_document(document_id)
+    async def status(
+        self, document_id: UUID, *, team_id: str = "legacy"
+    ) -> DocumentStatusResponse:
+        document = await self._get_document(document_id, team_id=team_id)
         return DocumentStatusResponse(
             document_id=_document_id(document),
             status=_status(_get(document, "status")),
@@ -322,7 +325,9 @@ class DocumentService:
         items = [self._document_response(document) for document in documents]
         return DocumentListResponse(items=items, total=len(items))
 
-    async def _get_document(self, document_id: UUID, *, for_update: bool = False) -> object:
+    async def _get_document(
+        self, document_id: UUID, *, team_id: str = "legacy", for_update: bool = False
+    ) -> object:
         try:
             async with self._repo_scope(write=for_update) as repo:
                 document = await repo.get_document(document_id, for_update=for_update)
@@ -334,6 +339,8 @@ class DocumentService:
             raise DocumentServiceUnavailableError("document lookup failed") from exc
         if document is None:
             raise DocumentNotFoundError("document was not found")
+        if getattr(document, "team_id", "legacy") != team_id:
+            raise DocumentNotFoundError("document was not found")
         return document
 
     @staticmethod
@@ -343,7 +350,7 @@ class DocumentService:
             "NotFoundError",
         }
 
-    async def delete(self, document_id: UUID) -> None:
+    async def delete(self, document_id: UUID, *, team_id: str = "legacy") -> None:
         """Delete Milvus -> assets -> PG, compensating in reverse on failure."""
 
         if self._store is None or self._storage is None:
@@ -357,6 +364,8 @@ class DocumentService:
             async with self._repo_scope(write=True) as repo:
                 document = await repo.get_document(document_id, for_update=True)
                 if document is None:
+                    raise DocumentNotFoundError("document was not found")
+                if getattr(document, "team_id", "legacy") != team_id:
                     raise DocumentNotFoundError("document was not found")
                 status = _status(_get(document, "status"))
                 if bool(_get(document, "current", default=False)):

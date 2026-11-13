@@ -446,10 +446,10 @@ def test_generated_answer_cannot_supply_its_own_citations() -> None:
 
 
 class _DocumentErrorService:
-    async def delete(self, _document_id: UUID) -> None:
+    async def delete(self, _document_id: UUID, *, team_id: str = "legacy") -> None:
         raise DocumentConflictError("the current document cannot be deleted")
 
-    async def status(self, _document_id: UUID) -> object:
+    async def status(self, _document_id: UUID, *, team_id: str = "legacy") -> object:
         raise DocumentNotFoundError("document was not found")
 
 

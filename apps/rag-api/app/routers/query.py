@@ -100,9 +100,10 @@ async def context(
     doc_id: UUID,
     chunk_id: UUID,
     service: Annotated[RagQueryService, Depends(get_rag_service)],
+    team_id: Annotated[str, Query(min_length=1, max_length=128)] = "legacy",
 ) -> ChunkContext:
     try:
-        return await service.context(doc_id, chunk_id)
+        return await service.context(doc_id, chunk_id, team_id=team_id)
     except (RagNotFoundError, RagValidationError, RagUnavailableError) as exc:
         _raise_http(exc)
 

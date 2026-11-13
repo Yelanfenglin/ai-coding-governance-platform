@@ -188,9 +188,10 @@ async def create_document(
 async def document_status(
     doc_id: UUID,
     service: Annotated[DocumentService, Depends(get_document_service)],
+    team_id: Annotated[str, Query(min_length=1, max_length=128)] = "legacy",
 ) -> DocumentStatusResponse:
     try:
-        return await service.status(doc_id)
+        return await service.status(doc_id, team_id=team_id)
     except (DocumentNotFoundError, DocumentServiceUnavailableError) as exc:
         _raise_service_http(exc)
 
@@ -201,10 +202,13 @@ async def list_documents(
     product: Annotated[str | None, Query()] = None,
     version: Annotated[str | None, Query()] = None,
     current: Annotated[bool | None, Query()] = None,
+    team_id: Annotated[str, Query(min_length=1, max_length=128)] = "legacy",
 ) -> DocumentListResponse:
     try:
         return await service.list(
-            DocumentFilters(product=product, version=version, current=current)
+            DocumentFilters(
+                product=product, version=version, current=current, team_id=team_id
+            )
         )
     except (DocumentServiceUnavailableError, ValueError) as exc:
         _raise_service_http(exc)
@@ -214,9 +218,10 @@ async def list_documents(
 async def delete_document(
     doc_id: UUID,
     service: Annotated[DocumentService, Depends(get_document_service)],
+    team_id: Annotated[str, Query(min_length=1, max_length=128)] = "legacy",
 ) -> Response:
     try:
-        await service.delete(doc_id)
+        await service.delete(doc_id, team_id=team_id)
     except (
         DocumentConflictError,
         DocumentDeleteError,
