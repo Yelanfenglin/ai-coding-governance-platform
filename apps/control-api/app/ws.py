@@ -12,6 +12,7 @@ offer/claim/ack 留给 D5-3；这里对未知帧回 error 但不断连，便于�
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Any
@@ -19,6 +20,7 @@ from typing import Any
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from sqlalchemy import text
 
+from .artifact_store import store_artifact
 from .db import SessionLocal, set_app_role
 from .dispatch_service import (
     ack_events,
@@ -38,6 +40,7 @@ from .pop import (
 from .registry import registry
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 CLOSE_AUTH = 4401
 CLOSE_DEVICE = 4403
@@ -136,6 +139,15 @@ async def device_socket(ws: WebSocket) -> None:
             # 与 HTTP 路由（dispatch/cancel）的推送共用同一把连接锁，避免帧交错。
             await registry.send(str(device_id), payload)
 
+        async def error(message: dict[str, Any], result: dict[str, Any]) -> None:
+            # daemon 的 _pending 按 assignment_id 等待 future；error 帧缺了它就会
+            # 一直挂到 30s 超时，让「明确失败」退化成「无响应」。
+            await send(
+                {"type": "error",
+                 "assignment_id": str(message.get("assignment_id") or ""),
+                 "code": result.get("code"), "detail": result.get("detail")}
+            )
+
         await send(
             {
                 "type": "hello_ack",
@@ -184,10 +196,7 @@ async def device_socket(ws: WebSocket) -> None:
                 if result.get("ok"):
                     await send({"type": "claim_ack", **result})
                 else:
-                    await send(
-                        {"type": "error", "code": result.get("code"),
-                         "detail": result.get("detail")}
-                    )
+                    await error(message, result)
             elif kind == "ack":
                 events = message.get("events")
                 try:
@@ -209,10 +218,7 @@ async def device_socket(ws: WebSocket) -> None:
                          "ticket_sequences": result["ticket_sequences"]}
                     )
                 else:
-                    await send(
-                        {"type": "error", "code": result.get("code"),
-                         "detail": result.get("detail")}
-                    )
+                    await error(message, result)
             elif kind == "cancel_ack":
                 try:
                     async with SessionLocal() as session:
@@ -231,10 +237,41 @@ async def device_socket(ws: WebSocket) -> None:
                                 "assignment_id": str(message.get("assignment_id") or ""),
                                 **result})
                 else:
-                    await send(
-                        {"type": "error", "code": result.get("code"),
-                         "detail": result.get("detail")}
-                    )
+                    await error(message, result)
+            elif kind == "artifact.upload":
+                try:
+                    async with SessionLocal() as session:
+                        await set_app_role(session)
+                        result = await store_artifact(
+                            session,
+                            device_id=device_id,
+                            assignment_id=str(message.get("assignment_id") or ""),
+                            lease_epoch=int(message.get("lease_epoch") or 0),
+                            kind=str(message.get("kind") or "diff"),
+                            content_class=str(message.get("content_class") or "sensitive"),
+                            content=str(message.get("content") or ""),
+                            sha256=str(message.get("sha256") or ""),
+                            size_bytes=int(message.get("size_bytes") or 0),
+                            client_request_id=(
+                                str(message.get("client_request_id"))
+                                if message.get("client_request_id")
+                                else None
+                            ),
+                        )
+                except (ValueError, TypeError):
+                    result = {"ok": False, "code": 4400,
+                              "detail": "malformed artifact.upload"}
+                except Exception:  # noqa: BLE001 - 上传失败必须回帧，不能打断 WSS 连接
+                    logger.exception("artifact.upload failed")
+                    result = {"ok": False, "code": 4500,
+                              "detail": "artifact upload failed"}
+                if result.get("ok"):
+                    await send({"type": "artifact_ack",
+                                "assignment_id": str(message.get("assignment_id") or ""),
+                                "client_request_id": message.get("client_request_id"),
+                                **result})
+                else:
+                    await error(message, result)
             elif kind == "assignment.final":
                 try:
                     async with SessionLocal() as session:
@@ -252,20 +289,19 @@ async def device_socket(ws: WebSocket) -> None:
                     result = {"ok": False, "code": 4400,
                               "detail": "malformed assignment.final"}
                 if result.get("ok"):
-                    await send({"type": "final_ack", **result})
+                    # finalize_assignment 的成功返回里没有 assignment_id，必须补上，
+                    # 否则 daemon 的 final future 会超时、journal 终态落不下去。
+                    await send({"type": "final_ack",
+                                "assignment_id": str(message.get("assignment_id") or ""),
+                                **result})
                 else:
-                    await send(
-                        {"type": "error", "code": result.get("code"),
-                         "detail": result.get("detail")}
-                    )
+                    await error(message, result)
             elif kind == "hello":
                 # 同一连接的 challenge 已消费，重复 hello 必须拒绝。
                 await _close(ws, CLOSE_AUTH, "server nonce already consumed")
                 return
             else:
-                await send(
-                    {"type": "error", "code": 4400, "detail": "unsupported frame type"}
-                )
+                await error(message, {"code": 4400, "detail": "unsupported frame type"})
     except WebSocketDisconnect:
         pass
     finally:

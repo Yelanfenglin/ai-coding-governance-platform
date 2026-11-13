@@ -5,6 +5,7 @@ import asyncio
 import json
 import secrets
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -157,6 +158,74 @@ async def test_flush_outbox_resends_and_clears(tmp_path: Path) -> None:
     await client._flush_outbox(ws)
     assert ws.sent[0]["type"] == "ack"
     assert client.journal.pending_events("a-1") == []
+
+
+async def test_negative_artifact_upload_failure_forces_failed_final(tmp_path: Path) -> None:
+    """复现项 5：diff 上传失败不得继续发 `succeeded=true` 的 final。"""
+    client, ws = _client(tmp_path)
+    # journal 与 workspace 分离，确保执行后确实产生 diff、触发上传路径。
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    client.journal = Journal(tmp_path / "journal")
+    client.config = replace(client.config, workspace=workspace)
+
+    replies = {
+        "claim": {"type": "claim_ack", "assignment_id": "a-1", "already": False},
+        "artifact.upload": {"type": "error", "assignment_id": "a-1",
+                            "code": 4400, "detail": "rejected"},
+        "ack": {"type": "ack_ack", "assignment_id": "a-1", "ticket_sequences": [1]},
+        "assignment.final": {"type": "final_ack", "assignment_id": "a-1",
+                             "status": "FAILED"},
+    }
+
+    async def fake_request(_ws, payload, _key):
+        ws.sent.append(payload)
+        return replies[payload["type"]]
+
+    async def runner(_args, *, event_sink=None, **_kwargs):
+        (workspace / "new.py").write_text("print('x')\n", encoding="utf-8")
+        event_sink({"step": 1})
+        return 0
+
+    client._request = fake_request  # type: ignore[method-assign]
+    client._runner = runner
+
+    await client._handle_offer(ws, {"assignment_id": "a-1", "lease_epoch": 1, "prompt": "p"})
+
+    finals = [p for p in ws.sent if p["type"] == "assignment.final"]
+    assert len(finals) == 1
+    assert finals[0]["succeeded"] is False
+    assert finals[0]["summary"]["problems"] == ["artifact_upload_failed"]
+    # 失败时重试一次，共两次上传尝试
+    assert sum(p["type"] == "artifact.upload" for p in ws.sent) == 2
+    assert client.journal.load("a-1")["state"] == "failed"
+
+
+async def test_negative_event_ack_failure_also_forces_failed_final(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+    replies = {
+        "claim": {"type": "claim_ack", "assignment_id": "a-1", "already": False},
+        "ack": {"type": "error", "assignment_id": "a-1", "code": 409},
+        "assignment.final": {"type": "final_ack", "assignment_id": "a-1",
+                             "status": "FAILED"},
+    }
+
+    async def fake_request(_ws, payload, _key):
+        ws.sent.append(payload)
+        return replies[payload["type"]]
+
+    async def runner(_args, *, event_sink=None, **_kwargs):
+        event_sink({"step": 1})
+        return 0
+
+    client._request = fake_request  # type: ignore[method-assign]
+    client._runner = runner
+
+    await client._handle_offer(ws, {"assignment_id": "a-1", "lease_epoch": 1, "prompt": "p"})
+
+    final = next(p for p in ws.sent if p["type"] == "assignment.final")
+    assert final["succeeded"] is False
+    assert final["summary"]["problems"] == ["event_ack_failed"]
 
 
 async def test_cancel_switches_final_to_cancel_ack(tmp_path: Path) -> None:

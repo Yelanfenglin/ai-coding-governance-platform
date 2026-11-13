@@ -123,8 +123,11 @@ services:
       # DDL 唯一来源，由只读挂载提供，镜像内不复制第二份。
       CONTROL_SCHEMA_SQL: /srv/infra/control/schema-a0a.sql
       CONTROL_HOST: 0.0.0.0
+      # 工件（diff 等）落本地持久卷；A0a 不做对象存储。
+      CONTROL_ARTIFACT_DIR: /data/artifacts
     volumes:
       - ./infra/control:/srv/infra/control:ro
+      - artifact-data:/data/artifacts
     command:
       - sh
       - -c
@@ -148,6 +151,7 @@ services:
 volumes:
   pg-data:
   agent-workspace:
+  artifact-data:
 
 networks:
   rag-milvus:

@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import json
 import secrets
 import uuid
@@ -23,6 +24,7 @@ import websockets
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .config import DaemonConfig
+from .diff import collect_diff, snapshot
 from .executor import ArgsFactory, Runner, execute_offer
 from .journal import Journal
 
@@ -136,7 +138,9 @@ class DeviceClient:
                 event = self._cancel_events.get(str(message.get("assignment_id") or ""))
                 if event is not None:
                     event.set()
-            elif kind in ("claim_ack", "ack_ack", "final_ack", "cancel_ack", "error"):
+            elif kind in (
+                "claim_ack", "ack_ack", "final_ack", "cancel_ack", "artifact_ack", "error"
+            ):
                 future = self._pending.pop(str(message.get("assignment_id") or ""), None)
                 if future is not None and not future.done():
                     future.set_result(message)
@@ -180,6 +184,7 @@ class DeviceClient:
                 events.append(record)
                 self.journal.enqueue_event(assignment_id, record)
 
+            before = snapshot(self.config.workspace, exclude=self.journal.root)
             try:
                 result = await execute_offer(
                     self.journal,
@@ -194,8 +199,31 @@ class DeviceClient:
             except Exception:  # noqa: BLE001 - 执行异常也要走 final
                 succeeded = False
 
-            if events:
-                await self._send_events(ws, assignment_id, epoch, events)
+            # 执行前后对比 workspace；有变化就作为 diff 工件上传（final 之前，
+            # 此时 assignment 仍处于活跃状态，服务端才接受上传）。
+            # 上传/事件回传失败绝不能继续宣告成功：否则服务端会记录一个
+            # COMPLETED 的工单，但 Diff/事件其实从未落库。
+            problems: list[str] = []
+            diff_text = collect_diff(
+                before, snapshot(self.config.workspace, exclude=self.journal.root)
+            )
+            if diff_text:
+                upload_request_id = uuid.uuid4().hex
+                uploaded = await self._upload_diff(
+                    ws, assignment_id, epoch, diff_text, upload_request_id
+                )
+                if uploaded.get("type") != "artifact_ack" or uploaded.get("ok") is False:
+                    # 服务端 assignment 仍活跃，允许原样重试一次（同一 request_id，服务端幂等）。
+                    uploaded = await self._upload_diff(
+                        ws, assignment_id, epoch, diff_text, upload_request_id
+                    )
+                if uploaded.get("type") != "artifact_ack" or uploaded.get("ok") is False:
+                    problems.append("artifact_upload_failed")
+
+            if events and not await self._send_events(ws, assignment_id, epoch, events):
+                problems.append("event_ack_failed")
+            if problems:
+                succeeded = False
 
             # cancel 后服务端已把 assignment 置 INTERRUPTED，此时再发 assignment.final
             # 会被 409 拒绝；必须走 cancel_ack 把状态收口成 CANCELLED。
@@ -213,7 +241,8 @@ class DeviceClient:
             final = await self._request(
                 ws,
                 {"type": "assignment.final", "assignment_id": assignment_id,
-                 "lease_epoch": epoch, "succeeded": succeeded},
+                 "lease_epoch": epoch, "succeeded": succeeded,
+                 "summary": {"problems": problems} if problems else None},
                 assignment_id,
             )
             if final.get("type") == "final_ack":
@@ -221,18 +250,40 @@ class DeviceClient:
         finally:
             self._cancel_events.pop(assignment_id, None)
 
+    async def _upload_diff(
+        self, ws: Any, assignment_id: str, epoch: int, diff_text: str, client_request_id: str
+    ) -> dict[str, Any]:
+        content = diff_text.encode("utf-8")
+        return await self._request(
+            ws,
+            {
+                "type": "artifact.upload",
+                "assignment_id": assignment_id,
+                "lease_epoch": epoch,
+                "client_request_id": client_request_id,
+                "kind": "diff",
+                "content_class": "sensitive",
+                "content": diff_text,
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "size_bytes": len(content),
+            },
+            assignment_id,
+        )
+
     async def _send_events(
         self, ws: Any, assignment_id: str, epoch: int, events: list[dict[str, Any]]
-    ) -> None:
+    ) -> bool:
         ack = await self._request(
             ws,
             {"type": "ack", "assignment_id": assignment_id, "lease_epoch": epoch,
              "events": events},
             assignment_id,
         )
-        if ack.get("type") == "ack_ack":
-            for event in events:
-                self.journal.ack_event(assignment_id, int(event["sequence"]))
+        if ack.get("type") != "ack_ack":
+            return False
+        for event in events:
+            self.journal.ack_event(assignment_id, int(event["sequence"]))
+        return True
 
     async def _flush_outbox(self, ws: Any) -> None:
         """重连后按 outbox 顺序重发未 ack 事件。"""

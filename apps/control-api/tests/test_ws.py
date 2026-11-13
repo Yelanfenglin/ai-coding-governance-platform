@@ -89,6 +89,62 @@ def _expect_close(ws, code: int) -> None:
     assert exc.value.code == code
 
 
+def test_artifact_upload_error_frame_carries_assignment_id(monkeypatch) -> None:
+    """复现项 5：失败帧缺 assignment_id 会让 daemon 的 future 挂到 30s 超时。"""
+    private, public = _keypair()
+    device_id = str(uuid4())
+    assignment_id = str(uuid4())
+    _patch_session(monkeypatch, (public, "active"), (1,), (7, uuid4(), False))
+
+    async def fake_store(_session, **_kwargs):
+        return {"ok": False, "code": 4400,
+                "detail": "unsupported artifact kind for upload"}
+
+    monkeypatch.setattr(ws_module, "store_artifact", fake_store)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/devices") as ws:
+            challenge = ws.receive_json()
+            ws.send_json(_hello(private, device_id, challenge["server_nonce"]))
+            assert ws.receive_json()["type"] == "hello_ack"
+            ws.send_json({
+                "type": "artifact.upload", "assignment_id": assignment_id,
+                "lease_epoch": 1, "kind": "diff", "content": "x",
+                "content_class": "sensitive", "sha256": "0" * 64, "size_bytes": 1,
+            })
+            frame = ws.receive_json()
+            assert frame["type"] == "error"
+            assert frame["assignment_id"] == assignment_id
+            assert frame["code"] == 4400
+
+
+def test_final_ack_carries_assignment_id(monkeypatch) -> None:
+    """finalize_assignment 的成功返回里没有 assignment_id，必须由帧层补齐。"""
+    private, public = _keypair()
+    device_id = str(uuid4())
+    assignment_id = str(uuid4())
+    _patch_session(monkeypatch, (public, "active"), (1,), (7, uuid4(), False))
+
+    async def fake_finalize(_session, **_kwargs):
+        return {"ok": True, "ticket_id": str(uuid4()), "status": "COMPLETED",
+                "ticket_sequence": 1}
+
+    monkeypatch.setattr(ws_module, "finalize_assignment", fake_finalize)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/devices") as ws:
+            challenge = ws.receive_json()
+            ws.send_json(_hello(private, device_id, challenge["server_nonce"]))
+            assert ws.receive_json()["type"] == "hello_ack"
+            ws.send_json({
+                "type": "assignment.final", "assignment_id": assignment_id,
+                "lease_epoch": 1, "succeeded": True,
+            })
+            frame = ws.receive_json()
+            assert frame["type"] == "final_ack"
+            assert frame["assignment_id"] == assignment_id
+
+
 def test_hello_ack_carries_generation_and_capabilities(monkeypatch) -> None:
     private, public = _keypair()
     device_id = str(uuid4())

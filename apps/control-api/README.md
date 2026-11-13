@@ -256,7 +256,8 @@ python -m app.run
 ## 仍需后续补的
 
 - `control_api_app` 的占位密码、Prompt 占位密钥都不能用于生产。
-- `decrypt_prompt` 已实现但尚无调用方，D6 派工时由 dispatcher 使用。
+- `decrypt_prompt` 已由 `pending_offers` 在 offer 下发时调用；`artifact` 工单的正文
+  分发仍待 D7。
 - **D6 第一步已落地**：`apps/agent-runtime/app/daemon/{config,journal,executor}.py`。
   journal 先 fsync 再允许 claim、只落 prompt_hash（白名单字段，绝不写明文）；
   executor 复用 `cli.build_parser` + `cli.run_once`，不重写执行循环；
@@ -281,8 +282,7 @@ python -m app.run
       scripts/verify_d6_e2e.py
   ```
 
-  7 项：在线投递、Prompt 原文到达 daemon、只执行一次、COMPLETED/FINISHED、
-  daemon 事件带 `source_sequence`、服务端 `ticket_sequence` 连续、outbox 清空。
+  当前共 **16 项**（含在线 cancel、Diff 工件、审计时间线、`final_ack` 终态与卷清理）。
 - **在线 cancel**：cancel 端点 commit 后向在线设备推 `cancel.request`（返回 `delivered`）；
   daemon 收到即 `cancel_event.set()`，执行结束后走 **`cancel_ack`** 而不是
   `assignment.final`——服务端此时已把 assignment 置 `INTERRUPTED`，发 final 会被 409。
@@ -291,8 +291,46 @@ python -m app.run
   `ticket_events`（带 `ticket_sequence`）与 `audit_events`（`metadata`/`result`）
   合并按时间排序，跨团队 404。注意 `audit_events` 的列是 `metadata` 不是 `payload`。
   目前审计写入尚未接（timeline 主要来自 ticket_events）。
-- 端到端 11 项：审计时间线、在线投递、Prompt 原文、只执行一次、COMPLETED/FINISHED、
-  在线 cancel、CANCELLED、daemon journal cancelled、daemon 事件序号、服务端序号连续、
-  outbox 清空。
-- 剩余：**Diff 工件**（daemon 生成 workspace diff → `artifacts(kind=diff)` →
-  下载校验 + 写审计）。
+- **Diff 工件**：daemon 执行前后对 workspace 做文本快照（**排除 journal 目录**），
+  `collect_diff` 生成 unified diff；通过 WSS `artifact.upload` 上传——连接已 PoP 认证，
+  不为 daemon 再造一套 HTTP 凭据。服务端落本地持久卷（`CONTROL_ARTIFACT_DIR`），
+  DB 只存 `storage_ref/sha256/size_bytes`。
+  下载 `GET /teams/{team_id}/artifacts/{id}` 校验团队后返回内容并写
+  `artifact.downloaded` 审计；列表里的 `available=false` 表示元数据在但内容不在
+  （未上传或已清理）——前端据此显示「暂不可查看」，不伪造内容。
+
+## D6 工件安全加固与生命周期
+
+外部复验发现 12 项问题，另有 1 项同类缺陷（`final_ack` 缺 `assignment_id`），已全部修复：
+
+- **服务端写入**：上传 kind 白名单只允许 `diff`；`artifact_path` 做 UUID 规范化 +
+  `resolve()/relative_to()` containment；大小与 sha256 一律以 `content.encode('utf-8')`
+  的实际字节为准，客户端声明值只做一致性核对；**先 INSERT 再写盘**——DB 约束失败
+  不落文件，写盘/commit 失败则 rollback 并清理已写文件。
+- **帧协议**：所有 `error` 帧与 `final_ack` 都带 `assignment_id`。缺了它 daemon 的
+  `_pending` future 会挂到 30s 超时，把「明确失败」退化成「无响应」。daemon 侧 diff
+  上传失败重试一次，仍失败则 `succeeded=false`（禁止虚假成功 final）；事件 ack 失败同样
+  标失败。
+- **diff 生成**：不跟随 symlink、`resolve()` 后拒绝 workspace 外路径；文件数/单文件大小
+  超限与读取失败都写 `# [snapshot]` 标记，并把路径记入 `omitted`，避免把「没采到」误报
+  成删除；非法 UTF-8 输出 `# [binary]` + sha256 标记块（不同非法字节不会生成空 diff）；
+  缺尾换行补换行以免 `-old+new` 粘连；截断**总长**不超过 `limit_bytes`（含标记后缀）。
+- **生命周期**：`python -m app.artifact_retention --once` 按 `retention_until` 删除到期
+  工件内容并置 `purged`（下载端 410，元数据保留供审计）；`--purge-orphans` 清理卷里
+  DB 无记录的文件与残留 `.tmp`，`--orphan-age-seconds` 防误删正在上传的文件。
+  E2E 的 finally 会调用它清卷，清理失败则脚本非零退出。
+- **镜像**：Dockerfile 不再 `pip install --no-deps .`（build isolation 会让构建卡死，
+  且把 `app` 复制进 site-packages 形成两份代码）；构建期强制导入
+  `app.main / app.artifact_store / app.artifact_retention / app.routes.artifacts`，
+  漏文件直接构建失败。**验证一律只用镜像，禁止 `docker cp` 热修**。
+
+验收命令（都用 agent-runtime venv）：
+
+```bash
+PYTHONPATH=apps/agent-runtime apps/agent-runtime/.venv/Scripts/python.exe scripts/verify_d6_e2e.py
+PYTHONPATH=apps/agent-runtime apps/agent-runtime/.venv/Scripts/python.exe scripts/verify_d6_artifact_negatives.py
+```
+
+新增负测：穿越 kind、声明大小撒谎、上传失败仍 final、无尾换行、非法 UTF-8、symlink
+越界；前两条与「失败帧带 assignment_id」另有真实容器 WSS 负测（9 项）覆盖。
+Windows 上「真实 symlink」用例会 skip（需开发者模式），逻辑分支由 monkeypatch 用例覆盖。

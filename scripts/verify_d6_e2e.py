@@ -35,6 +35,8 @@ EMAIL = "a0a-d6e-admin@example.com"
 ROOT = Path(__file__).resolve().parents[1]
 
 CLEANUP = """
+delete from control.audit_events where team_id in
+  (select id from control.teams where slug like 'd6e-%');
 delete from control.ticket_events where ticket_id in
   (select id from control.tickets where idempotency_key like 'd6e-%');
 delete from control.event_stream_cursors where stream_id in
@@ -48,6 +50,8 @@ delete from control.dispatch_commands where assignment_id in
 delete from control.assignments where ticket_id in
   (select id from control.tickets where idempotency_key like 'd6e-%');
 delete from control.domain_events where aggregate_id in
+  (select id from control.tickets where idempotency_key like 'd6e-%');
+delete from control.artifacts where ticket_id in
   (select id from control.tickets where idempotency_key like 'd6e-%');
 delete from control.tickets where idempotency_key like 'd6e-%';
 delete from control.workspace_bindings where workspace_ref like 'd6e-%';
@@ -74,6 +78,25 @@ def b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
+def cleanup_artifact_volume(api_container: str) -> tuple[bool, str]:
+    """DB 清理之后，用**容器内**的 retention 任务删孤儿文件并核对卷已空。
+
+    不手工 `rm` 通配、不依赖宿主路径；同时验证镜像里确实含该模块（缺模块会直接失败）。
+    """
+    run = subprocess.run(
+        ["docker", "exec", api_container, "python", "-m", "app.artifact_retention",
+         "--once", "--purge-orphans", "--orphan-age-seconds", "0"],
+        capture_output=True, text=True, timeout=120, encoding="utf-8", errors="replace")
+    check = subprocess.run(
+        ["docker", "exec", api_container, "sh", "-c",
+         "ls -1 /data/artifacts/*.diff 2>/dev/null | wc -l"],
+        capture_output=True, text=True, timeout=60, encoding="utf-8", errors="replace")
+    remaining = check.stdout.strip()
+    ok = run.returncode == 0 and remaining == "0"
+    detail = (run.stdout + run.stderr).strip()[-200:] + f" | remaining={remaining}"
+    return ok, detail
+
+
 def get_json(base: str, path: str, cookie: str) -> tuple[int, dict]:
     import urllib.error
     import urllib.request
@@ -85,6 +108,19 @@ def get_json(base: str, path: str, cookie: str) -> tuple[int, dict]:
             return response.status, json.loads(response.read().decode() or "{}")
     except urllib.error.HTTPError as exc:
         return exc.code, json.loads(exc.read().decode() or "{}")
+
+
+def get_raw(base: str, path: str, cookie: str) -> tuple[int, str]:
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(base + path, headers={"Cookie": cookie}, method="GET")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=10) as response:
+            return response.status, response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", errors="replace")
 
 
 def post_json(base: str, path: str, body: dict, cookie: str) -> tuple[int, dict]:
@@ -128,6 +164,9 @@ async def main_async() -> int:
     opened = False
     daemon_task: asyncio.Task | None = None
     journal_dir = Path(tempfile.mkdtemp(prefix="d6e-journal-"))
+    workspace = journal_dir / "workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    journal_root = journal_dir / "journal"
 
     try:
         await asyncio.to_thread(psql, CLEANUP)
@@ -214,9 +253,9 @@ insert into control.workspace_bindings (
             private_key=private.private_bytes(
                 serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
                 serialization.NoEncryption()),
-            journal_dir=journal_dir, workspace=journal_dir,
+            journal_dir=journal_root, workspace=workspace,
         )
-        journal = Journal(journal_dir)
+        journal = Journal(journal_root)
         executed: list[str] = []
         seen_prompt: list[str] = []
 
@@ -231,6 +270,9 @@ insert into control.workspace_bindings (
                     await asyncio.sleep(0.05)
                 return 1
             seen_prompt.append(question)
+            (workspace / "app.py").write_text(
+                "print('hello from daemon')\n", encoding="utf-8"
+            )
             event_sink({"step": "plan"})
             event_sink({"step": "apply"})
             return 0
@@ -309,18 +351,51 @@ insert into control.workspace_bindings (
                 break
             await asyncio.sleep(0.2)
 
-        code, audit = await asyncio.to_thread(
+        # final_ack 若缺 assignment_id，daemon 的 future 会超时、journal 终态落不下去，
+        # 但服务端 ticket 早已 COMPLETED——只有验 journal 才能抓到这个回归。
+        journal1: dict = {}
+        for _ in range(25):
+            journal1 = journal.load(assignment_id) or {}
+            if journal1.get("state") == "finished":
+                break
+            await asyncio.sleep(0.2)
+
+        audit_code, audit = await asyncio.to_thread(
             get_json, args.base_url, f"/api/v1/teams/{team}/tickets/{ticket}/audit", cookie)
         timeline_rows = audit.get("timeline", [])
 
+        # Diff 工件：上传 → 列表 → 下载 → 跨团队 404 → 审计
+        code, arts = await asyncio.to_thread(
+            get_json, args.base_url,
+            f"/api/v1/teams/{team}/artifacts?ticket_id={ticket}", cookie)
+        diff_artifacts = [a for a in arts.get("artifacts", []) if a.get("kind") == "diff"]
+        artifact_id = diff_artifacts[0]["id"] if diff_artifacts else ""
+        code, body = await asyncio.to_thread(
+            get_raw, args.base_url,
+            f"/api/v1/teams/{team}/artifacts/{artifact_id}", cookie)
+        cross_code, _ = await asyncio.to_thread(
+            get_json, args.base_url,
+            f"/api/v1/teams/{uuid.uuid4()}/artifacts/{artifact_id}", cookie)
+        audit_count = (await asyncio.to_thread(
+            psql, "select count(*) from control.audit_events "
+                  f"where action = 'artifact.downloaded' and resource_id = '{artifact_id}'",
+            tuples_only=True)).stdout.strip()
+
         checks = [
+            ("diff artifact uploaded and available",
+             bool(artifact_id) and diff_artifacts[0].get("available") is True),
+            ("diff downloads with expected content",
+             code == 200 and "print('hello from daemon')" in body),
+            ("cross-team artifact download 404", cross_code == 404),
+            ("download writes audit", audit_count == "1"),
             ("audit timeline merges ticket events",
-             code == 200 and len(timeline_rows) == 6
+             audit_code == 200 and len(timeline_rows) == 6
              and timeline_rows[0]["type"] == "ticket.created"),
             ("offer delivered to online device", bool(dispatched.get("delivered"))),
             ("prompt reached daemon verbatim", seen_prompt == [prompt_text]),
             ("daemon executed offer once", executed.count(prompt_text) == 1),
             ("ticket COMPLETED / assignment FINISHED", state == "COMPLETED|FINISHED"),
+            ("daemon journal finished after final_ack", journal1.get("state") == "finished"),
             ("online cancel delivered", bool(cancelled.get("delivered"))),
             ("cancelled end to end", state2 == "CANCELLED|CANCELLED"),
             ("daemon journal cancelled", journal2.get("state") == "cancelled"),
@@ -349,7 +424,13 @@ insert into control.workspace_bindings (
         if opened:
             psql("update control.cluster_meta set dispatch_enabled = false where id;")
         r = psql(CLEANUP)
-        print("fixture cleanup:", "OK" if r.returncode == 0 else "FAILED")
+        db_ok = r.returncode == 0
+        volume_ok, volume_detail = cleanup_artifact_volume(args.api_container)
+        print("fixture cleanup:", "OK" if db_ok else "FAILED")
+        print("artifact volume cleanup:", "OK" if volume_ok else "FAILED", volume_detail)
+        if not (db_ok and volume_ok):
+            # 清理失败必须让脚本非零退出，否则「15/15 PASS」会掩盖卷里残留工件。
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

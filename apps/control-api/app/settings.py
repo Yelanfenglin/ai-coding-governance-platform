@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     prompt_absolute_retention_days: int = 30
     # 设备配对码 TTL（分钟）。码只存 sha256，一次性消费。
     pairing_code_ttl_minutes: int = 10
+    # 工件落盘目录（A0a 本地持久卷）；容器里由 compose 挂卷。
+    artifact_dir: str = "/data/artifacts"
+    max_artifact_bytes: int = 2_000_000
+    # 工件保留期（天）：到期由 `python -m app.artifact_retention --once` 清理文件内容。
+    artifact_retention_days: int = 30
 
 
 settings = Settings()
