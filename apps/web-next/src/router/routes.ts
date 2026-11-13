@@ -6,4 +6,19 @@ export const routes: RouteRecordRaw[] = [
     name: "workspace",
     component: () => import("../views/AgentWorkspace.vue"),
   },
+  {
+    path: "/control/login",
+    name: "control-login",
+    component: () => import("../control/ControlLogin.vue"),
+  },
+  {
+    path: "/control/projects",
+    name: "control-projects",
+    component: () => import("../control/ControlProjects.vue"),
+  },
+  {
+    path: "/control/tickets/:teamId/:ticketId",
+    name: "control-ticket",
+    component: () => import("../control/ControlTicket.vue"),
+  },
 ];
