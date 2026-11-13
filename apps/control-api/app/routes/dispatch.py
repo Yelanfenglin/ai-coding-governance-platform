@@ -33,6 +33,27 @@ class DispatchRequest(BaseModel):
     workspace_binding_id: UUID
 
 
+async def _ensure_no_pending_approval(
+    session: AsyncSession, *, team_id: UUID, ticket_id: UUID
+) -> None:
+    """A1a：存在待审批请求时阻断派工/重排；批准或驳回后放行。"""
+    row = (
+        await session.execute(
+            text(
+                "select 1 from control.approvals "
+                "where team_id = :t and ticket_id = :id and status = 'pending' limit 1"
+            ),
+            {"t": str(team_id), "id": str(ticket_id)},
+        )
+    ).first()
+    if row is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "approval_required",
+                    "reason": "ticket has a pending approval"},
+        )
+
+
 class CancelRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     reason: str | None = Field(default=None, max_length=500)
@@ -53,6 +74,7 @@ async def dispatch_ticket(
     - 同一 ticket 已有活跃 assignment 时直接复用，不新建 attempt、不递增 epoch。
     """
     await set_tenant_context(session, team_id, auth.user_id)
+    await _ensure_no_pending_approval(session, team_id=team_id, ticket_id=ticket_id)
     try:
         await assert_dispatch_allowed(session)
     except DispatchGateError as exc:
@@ -235,6 +257,7 @@ async def retry_ticket(
 ) -> dict[str, object]:
     """重排失败的 attempt：attempt_no+1、lease_epoch+1；effect unknown 拒绝。"""
     await set_tenant_context(session, team_id, auth.user_id)
+    await _ensure_no_pending_approval(session, team_id=team_id, ticket_id=ticket_id)
     result = await retry_assignment(session, team_id=team_id, ticket_id=ticket_id)
     if not result.get("ok"):
         code = int(result.get("code") or 409)

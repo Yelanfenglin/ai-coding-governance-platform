@@ -36,7 +36,10 @@ class _Client:
             with self.opener.open(request, timeout=15) as response:
                 return response.status, json.loads(response.read() or b"null")
         except urllib.error.HTTPError as exc:
-            return exc.code, None
+            try:
+                return exc.code, json.loads(exc.read() or b"null")
+            except Exception:  # noqa: BLE001 - 错误体不是 JSON 时只保留状态码
+                return exc.code, None
 
 
 def _psql(sql: str) -> None:
@@ -117,6 +120,19 @@ def main() -> int:
         checks.append(("request approval", code == 201))
         approval_id = (approval or {}).get("id", "")
 
+        code, blocked = client.call(
+            "POST", f"/api/v1/teams/{team}/tickets/{ticket_id}/dispatch",
+            {
+                "device_id": "00000000-0000-0000-0000-000000000001",
+                "workspace_binding_id": "00000000-0000-0000-0000-000000000002",
+            },
+        )
+        detail = (blocked or {}).get("detail", {}) if isinstance(blocked, dict) else {}
+        checks.append(
+            ("pending approval blocks dispatch",
+             code == 409 and detail.get("code") == "approval_required")
+        )
+
         code, listing = client.call(
             "GET", f"/api/v1/teams/{team}/tickets/{ticket_id}/approvals"
         )
@@ -136,6 +152,19 @@ def main() -> int:
             {"decision": "rejected"},
         )
         checks.append(("double decide -> 409", code == 409))
+
+        code, after = client.call(
+            "POST", f"/api/v1/teams/{team}/tickets/{ticket_id}/dispatch",
+            {
+                "device_id": "00000000-0000-0000-0000-000000000001",
+                "workspace_binding_id": "00000000-0000-0000-0000-000000000002",
+            },
+        )
+        after_detail = (after or {}).get("detail", {}) if isinstance(after, dict) else {}
+        checks.append(
+            ("approved approval clears gate (dispatch_blocked next)",
+             code == 409 and after_detail.get("code") == "dispatch_blocked")
+        )
 
         code, _ = client.call(
             "GET", "/api/v1/teams/00000000-0000-0000-0000-000000000000/tickets/"
