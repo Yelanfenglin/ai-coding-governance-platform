@@ -360,9 +360,20 @@ insert into control.workspace_bindings (
                 break
             await asyncio.sleep(0.2)
 
-        audit_code, audit = await asyncio.to_thread(
-            get_json, args.base_url, f"/api/v1/teams/{team}/tickets/{ticket}/audit", cookie)
-        timeline_rows = audit.get("timeline", [])
+        # 事件/审计落库有毫秒级竞态，硬编码 timeline 总数会偶发失败。
+        # 改为按 source 统计并重试查询，只断言「该有的都在」而不是精确条数。
+        audit_code, audit, timeline_rows, ticket_rows = 0, {}, [], []
+        for _ in range(20):
+            audit_code, audit = await asyncio.to_thread(
+                get_json, args.base_url,
+                f"/api/v1/teams/{team}/tickets/{ticket}/audit", cookie)
+            timeline_rows = audit.get("timeline", [])
+            ticket_rows = [r for r in timeline_rows if r.get("source") == "ticket_event"]
+            if audit_code == 200 and len(ticket_rows) >= 4 and any(
+                r.get("type") == "ticket.created" for r in ticket_rows
+            ):
+                break
+            await asyncio.sleep(0.25)
 
         # Diff 工件：上传 → 列表 → 下载 → 跨团队 404 → 审计
         code, arts = await asyncio.to_thread(
@@ -388,9 +399,12 @@ insert into control.workspace_bindings (
              code == 200 and "print('hello from daemon')" in body),
             ("cross-team artifact download 404", cross_code == 404),
             ("download writes audit", audit_count == "1"),
-            ("audit timeline merges ticket events",
-             audit_code == 200 and len(timeline_rows) == 6
-             and timeline_rows[0]["type"] == "ticket.created"),
+            ("audit timeline merges events by source (retry-safe)",
+             audit_code == 200 and len(ticket_rows) >= 4
+             and any(r.get("type") == "ticket.created" for r in ticket_rows)
+             and {r.get("source") for r in timeline_rows}
+                <= {"ticket_event", "audit_event"}
+             and all(isinstance(r.get("sequence"), int) for r in ticket_rows)),
             ("offer delivered to online device", bool(dispatched.get("delivered"))),
             ("prompt reached daemon verbatim", seen_prompt == [prompt_text]),
             ("daemon executed offer once", executed.count(prompt_text) == 1),

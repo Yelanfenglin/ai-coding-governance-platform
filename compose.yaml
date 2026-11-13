@@ -108,6 +108,8 @@ services:
       - "host.docker.internal:host-gateway"
 
   control-api:
+    # 与 artifact-retention worker 共用同一镜像，避免同一份代码构建两次。
+    image: embedded-ai-coding-control-api:latest
     build: ./apps/control-api
     restart: unless-stopped
     environment:
@@ -147,6 +149,34 @@ services:
       timeout: 5s
       start_period: 40s
       retries: 3
+
+  # 工件保留期常驻 worker：按 retention_until 清理到期内容，并清卷内孤儿文件。
+  # 与 control-api 共用镜像和 artifact-data 卷；不跑迁移、不暴露端口。
+  # 注意：这是配置变更，需下次 `docker compose up -d` 才会启动该服务。
+  artifact-retention:
+    image: embedded-ai-coding-control-api:latest
+    build: ./apps/control-api
+    restart: unless-stopped
+    environment:
+      # 跨团队扫描必须用平台级连接绕过 FORCE RLS，与 app.retention 一致。
+      CONTROL_DATABASE_URL: postgresql+psycopg://rag:${POSTGRES_PASSWORD}@postgres:5432/control
+      CONTROL_APP_DATABASE_URL: postgresql+psycopg://control_api_app:${CONTROL_APP_PASSWORD:-control-local-dev}@postgres:5432/control
+      CONTROL_ARTIFACT_DIR: /data/artifacts
+      CONTROL_ARTIFACT_RETENTION_DAYS: ${CONTROL_ARTIFACT_RETENTION_DAYS:-30}
+    volumes:
+      - artifact-data:/data/artifacts
+    command:
+      - python
+      - -m
+      - app.artifact_retention
+      - --interval
+      - "3600"
+      - --purge-orphans
+      - --orphan-age-seconds
+      - "3600"
+    depends_on:
+      postgres:
+        condition: service_healthy
 
 volumes:
   pg-data:

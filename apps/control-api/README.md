@@ -334,3 +334,43 @@ PYTHONPATH=apps/agent-runtime apps/agent-runtime/.venv/Scripts/python.exe script
 新增负测：穿越 kind、声明大小撒谎、上传失败仍 final、无尾换行、非法 UTF-8、symlink
 越界；前两条与「失败帧带 assignment_id」另有真实容器 WSS 负测（9 项）覆盖。
 Windows 上「真实 symlink」用例会 skip（需开发者模式），逻辑分支由 monkeypatch 用例覆盖。
+
+## A0a SSE 事件流
+
+`GET /api/v1/teams/{team_id}/tickets/{ticket_id}/events`（`text/event-stream`，
+cookie 会话 + `require_team_role("member")`）：
+
+- `id` 复用 `ticket_events.ticket_sequence`，`event` 是事件 type，`data` 是 JSON。
+- 首连（无 `Last-Event-ID`）回放全部历史再持续推送；重连带 `Last-Event-ID`，
+  或 query `last_event_id`（query 优先），只发 `ticket_sequence > last`，不丢不重。
+  非法头按 0 处理——宁可重放让客户端按 id 去重，也不能丢事件。
+- 无新事件时每秒发 `: keep-alive` 注释心跳，不带 id、不推进游标。
+- 每个轮询周期**新开 session 并重设租户上下文**：不开长事务、连接池不串租户，
+  且 READ COMMITTED 下能看到刚提交的事件。
+- 跨团队 / 同团队不存在工单一律 404；未认证 401。
+
+前端用原生 `EventSource(url, {withCredentials: true})` 即可，同源 cookie 自动携带，
+浏览器重连会自动带 `Last-Event-ID`。
+
+```bash
+PYTHONPATH=apps/agent-runtime apps/agent-runtime/.venv/Scripts/python.exe scripts/verify_sse.py
+```
+
+9 项真实容器验收：首连回放、重连不重、断线期间新事件不丢、非法头回退、
+query 优先级、401 / 跨团队 404 / 不存在工单 404。
+
+## 工件保留期常驻 worker
+
+`compose.yaml` 新增 `artifact-retention` service：与 control-api **共用镜像**并共享
+`artifact-data` 卷，每小时跑 `app.artifact_retention --interval 3600 --purge-orphans
+--orphan-age-seconds 3600`；不跑迁移、不暴露端口。这是配置变更，**需下次
+`docker compose up -d` 才会启动**——本轮验证只启动 control-api，未擅自拉起 worker。
+
+`verify_d6_e2e.py` 的审计时间线断言已改成按 `source` 统计 + 重试查询，不再硬编码
+timeline 总条数（事件/审计落库有毫秒级竞态，旧写法偶发失败）。
+
+## 下一步：最小前端 3 页
+
+登录、项目/工单列表、工单详情（事件时间线 + Diff 面板 + 取消按钮）。
+建议**服务端渲染 + 原生 EventSource**，不引入 JS/TS 构建链，符合 Python-only 偏好；
+Diff 面板用 `GET /artifacts?ticket_id=` 的 `available` 字段决定显示内容还是「暂不可查看」。
