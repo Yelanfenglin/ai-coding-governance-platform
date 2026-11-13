@@ -127,6 +127,14 @@ jobs:
         env:
           PGPASSWORD: ci
         run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/verify_schema_0008.sql
+      - name: Apply 0009 git integrations
+        env:
+          PGPASSWORD: ci
+        run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/schema-0009-git-integrations.sql
+      - name: Assert 0009 git integrations + grants
+        env:
+          PGPASSWORD: ci
+        run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/verify_schema_0009.sql
       - name: Assert protocol version sync (N-1 compatibility)
         run: python scripts/check_protocol_sync.py
       - name: Assert role-table grants matrix

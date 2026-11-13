@@ -71,6 +71,7 @@ E2E_CHECKS: list[tuple[str, list[str], str]] = [
     ("A1a rag acl", ["scripts/verify_a1a_rag_acl.py"], "rag"),
     ("A1a approvals", ["scripts/verify_a1a_approvals.py"], "agent"),
     ("A1b automation", ["scripts/verify_a1b_automation.py"], "agent"),
+    ("A1b git webhook", ["scripts/verify_a1b_git_webhook.py"], "agent"),
 ]
 
 

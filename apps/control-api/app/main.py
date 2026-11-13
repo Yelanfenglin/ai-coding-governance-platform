@@ -20,6 +20,8 @@ from .routes.devices import pair_router as devices_pair_router
 from .routes.devices import router as devices_router
 from .routes.dispatch import router as dispatch_router
 from .routes.events import router as events_router
+from .routes.git_webhooks import team_router as git_integrations_router
+from .routes.git_webhooks import webhook_router as git_webhook_router
 from .routes.projects import router as projects_router
 from .routes.teams import router as teams_router
 from .routes.tickets import item_router as tickets_item_router
@@ -59,6 +61,8 @@ app.include_router(approvals_decide_router)
 app.include_router(automation_rule_router)
 app.include_router(automation_trigger_router)
 app.include_router(events_router)
+app.include_router(git_integrations_router)
+app.include_router(git_webhook_router)
 app.include_router(ws_router)
 
 
