@@ -9,7 +9,13 @@ from uuid import UUID
 import httpx
 import pytest
 
-from app.dependencies import get_document_service, get_rag_service, get_storage_manager
+from app.auth_scope import ApiScope
+from app.dependencies import (
+    get_document_service,
+    get_rag_service,
+    get_storage_manager,
+    require_api_scope,
+)
 from app.document_service import (
     DocumentConflictError,
     DocumentDeleteError,
@@ -78,11 +84,29 @@ def test_optional_api_key_authentication() -> None:
     assert allowed.json() == []
 
 
-def test_unconfigured_api_key_does_not_require_header_and_invalid_query_is_422() -> None:
+def test_unconfigured_api_key_is_fail_closed() -> None:
+    import asyncio
+
+    import pytest
+    from fastapi import HTTPException
+
+    from app.auth_scope import authenticate
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(
+            authenticate(
+                settings=SimpleNamespace(api_key=""),
+                session_factory=lambda: None,
+                supplied=None,
+            )
+        )
+    assert exc.value.status_code == 401
+
+
+def test_invalid_query_is_422() -> None:
     app = create_app(_settings())
     app.dependency_overrides[get_rag_service] = lambda: _EmptySearchService()
 
-    assert _request(app, "GET", "/api/rag/search", params={"question": "okay"}).status_code == 200
     assert _request(app, "GET", "/api/rag/search", params={"question": "   "}).status_code == 422
     assert (
         _request(
@@ -455,6 +479,7 @@ class _DocumentErrorService:
 
 def test_document_routes_map_not_found_and_current_conflict() -> None:
     app = create_app(_settings())
+    app.dependency_overrides[require_api_scope] = lambda: ApiScope("platform")
     app.dependency_overrides[get_document_service] = lambda: _DocumentErrorService()
     document_id = "33333333-3333-3333-3333-333333333333"
 
@@ -508,6 +533,7 @@ def test_upload_closes_uploadfile_before_submitting_path_only_task() -> None:
     storage = _UploadStorage()
     service = _UploadService(storage)
     app = create_app(_settings())
+    app.dependency_overrides[require_api_scope] = lambda: ApiScope("platform")
     app.dependency_overrides[get_storage_manager] = lambda: storage
     app.dependency_overrides[get_document_service] = lambda: service
 
@@ -529,6 +555,7 @@ def test_upload_rejects_non_pdf_extension_before_storage() -> None:
     storage = _UploadStorage()
     service = _UploadService(storage)
     app = create_app(_settings())
+    app.dependency_overrides[require_api_scope] = lambda: ApiScope("platform")
     app.dependency_overrides[get_storage_manager] = lambda: storage
     app.dependency_overrides[get_document_service] = lambda: service
 

@@ -20,7 +20,8 @@ from fastapi import (
     status,
 )
 
-from ..dependencies import get_document_service, get_storage_manager, require_api_key
+from ..auth_scope import ApiScope
+from ..dependencies import get_document_service, get_storage_manager, require_api_scope
 from ..document_service import (
     DocumentConflictError,
     DocumentDeleteError,
@@ -40,7 +41,7 @@ from ..schemas import (
     normalize_version,
 )
 
-router = APIRouter(tags=["documents"], dependencies=[Depends(require_api_key)])
+router = APIRouter(tags=["documents"], dependencies=[Depends(require_api_scope)])
 
 
 def _get(value: object, *names: str, default: Any = None) -> Any:
@@ -124,7 +125,9 @@ async def create_document(
     language: Annotated[Language, Form()] = "zh-CN",
     title: Annotated[str | None, Form(max_length=512)] = None,
     team_id: Annotated[str, Form(min_length=1, max_length=128)] = "legacy",
+    scope: Annotated[ApiScope, Depends(require_api_scope)] = None,
 ) -> JobAccepted:
+    team_id = scope.resolve(team_id)
     # Reject malformed scope before consuming and persisting a potentially large
     # request body.  StorageManager owns size/magic/path containment checks.
     client_name = (file.filename or "").replace("\\", "/").rsplit("/", maxsplit=1)[-1]
@@ -189,7 +192,9 @@ async def document_status(
     doc_id: UUID,
     service: Annotated[DocumentService, Depends(get_document_service)],
     team_id: Annotated[str, Query(min_length=1, max_length=128)] = "legacy",
+    scope: Annotated[ApiScope, Depends(require_api_scope)] = None,
 ) -> DocumentStatusResponse:
+    team_id = scope.resolve(team_id)
     try:
         return await service.status(doc_id, team_id=team_id)
     except (DocumentNotFoundError, DocumentServiceUnavailableError) as exc:
@@ -203,7 +208,9 @@ async def list_documents(
     version: Annotated[str | None, Query()] = None,
     current: Annotated[bool | None, Query()] = None,
     team_id: Annotated[str, Query(min_length=1, max_length=128)] = "legacy",
+    scope: Annotated[ApiScope, Depends(require_api_scope)] = None,
 ) -> DocumentListResponse:
+    team_id = scope.resolve(team_id)
     try:
         return await service.list(
             DocumentFilters(
@@ -219,7 +226,9 @@ async def delete_document(
     doc_id: UUID,
     service: Annotated[DocumentService, Depends(get_document_service)],
     team_id: Annotated[str, Query(min_length=1, max_length=128)] = "legacy",
+    scope: Annotated[ApiScope, Depends(require_api_scope)] = None,
 ) -> Response:
+    team_id = scope.resolve(team_id)
     try:
         await service.delete(doc_id, team_id=team_id)
     except (

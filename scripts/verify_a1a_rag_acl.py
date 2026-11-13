@@ -20,13 +20,15 @@ import urllib.request
 from app.db.models import Document, DocumentStatus
 from app.db.repo import RagRepository
 from app.db.repo import SearchScope as RepoSearchScope
-from sqlalchemy import delete
+from sqlalchemy import delete, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
 DEFAULT_URL = "postgresql+psycopg://rag:ragcompose2026@127.0.0.1:5433/rag_kb"
 DEFAULT_API = "http://127.0.0.1:8080"
 PRODUCT = "aclverify"
+TEAM_A_KEY = "rag-test-key-team-a"
+TEAM_B_KEY = "rag-test-key-team-b"
 
 
 def _secret(name: str, container: str) -> str:
@@ -87,6 +89,19 @@ async def _run(url: str, api_base: str, api_key: str) -> int:
             await session.flush()
             doc_a_id, doc_b_id = doc_a.id, doc_b.id
             await session.commit()
+            await session.execute(
+                text(
+                    "insert into rag_api_keys (key_hash, team_id, label) values "
+                    "(:a, 'team-a', 'acl-verify'), (:b, 'team-b', 'acl-verify') "
+                    "on conflict (key_hash) do update set team_id = excluded.team_id, "
+                    "status = 'active'"
+                ),
+                {
+                    "a": hashlib.sha256(TEAM_A_KEY.encode()).hexdigest(),
+                    "b": hashlib.sha256(TEAM_B_KEY.encode()).hexdigest(),
+                },
+            )
+            await session.commit()
 
         async with AsyncSession(engine) as session:
             repo = RagRepository(session)
@@ -118,28 +133,33 @@ async def _run(url: str, api_base: str, api_key: str) -> int:
         )
 
         status, body = _api_get(
-            api_base, f"/api/rag/documents?team_id=team-a&product={PRODUCT}", api_key
+            api_base, f"/api/rag/documents?team_id=team-a&product={PRODUCT}", TEAM_A_KEY
         )
         items = (body or {}).get("items", []) if isinstance(body, dict) else []
         checks.append(
-            ("api: list team-a returns only team-a docs",
+            ("api: team-a key lists only team-a docs",
              status == 200 and len(items) == 1)
         )
         code_b, _ = _api_get(
-            api_base, f"/api/rag/documents/{doc_a_id}/status?team_id=team-b", api_key
+            api_base, f"/api/rag/documents/{doc_a_id}/status?team_id=team-b", TEAM_A_KEY
         )
         code_a, _ = _api_get(
-            api_base, f"/api/rag/documents/{doc_a_id}/status?team_id=team-a", api_key
+            api_base, f"/api/rag/documents/{doc_a_id}/status?team_id=team-a", TEAM_A_KEY
         )
-        checks.append(("api: cross-team status -> 404", code_b == 404))
+        checks.append(("api: key cannot switch team -> 403", code_b == 403))
         checks.append(("api: own-team status -> 200", code_a == 200))
         code_del = _api_delete(
-            api_base, f"/api/rag/documents/{doc_b_id}?team_id=team-a", api_key
+            api_base, f"/api/rag/documents/{doc_b_id}?team_id=team-b", TEAM_A_KEY
         )
-        checks.append(("api: cross-team delete -> 404", code_del == 404))
+        checks.append(("api: key cannot delete other team -> 403", code_del == 403))
+        code_anon, _ = _api_get(api_base, "/api/rag/documents", "")
+        checks.append(("api: anonymous -> 401", code_anon == 401))
     finally:
         async with AsyncSession(engine) as session:
             await session.execute(delete(Document).where(Document.product == PRODUCT))
+            await session.execute(
+                text("delete from rag_api_keys where label = 'acl-verify'")
+            )
             await session.commit()
         await engine.dispose()
 

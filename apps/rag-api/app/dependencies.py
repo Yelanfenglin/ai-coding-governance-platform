@@ -7,6 +7,8 @@ from typing import Annotated, Any
 
 from fastapi import Header, HTTPException, Request, status
 
+from .auth_scope import ApiScope, authenticate
+
 
 def _state_value(request: Request, *names: str) -> Any:
     for name in names:
@@ -101,6 +103,19 @@ async def require_api_key(
         )
 
 
+async def require_api_scope(
+    request: Request,
+    supplied_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
+) -> ApiScope:
+    """数据端点用：平台 key 或团队 key，二者都没有则 fail-closed。"""
+
+    return await authenticate(
+        settings=get_settings(request),
+        session_factory=lambda: get_session_factory(request),
+        supplied=supplied_key,
+    )
+
+
 # A descriptive alias is useful to callers that read this as a verifier rather
 # than a router dependency.  Both names execute the same constant-time path.
 verify_api_key = require_api_key
@@ -119,5 +134,6 @@ __all__ = [
     "get_store",
     "get_task_runner",
     "require_api_key",
+    "require_api_scope",
     "verify_api_key",
 ]
