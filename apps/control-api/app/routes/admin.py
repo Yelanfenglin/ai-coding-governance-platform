@@ -46,18 +46,19 @@ def goaway_frame(body: DrainRequest, generation: int) -> dict[str, Any]:
 
 
 async def _require_cluster_admin(auth: AuthContext, session: AsyncSession) -> None:
+    """drain 是集群级操作：只认显式平台管理员，不认任意团队 admin。"""
+
     row = (
         await session.execute(
             text(
-                "select 1 from control.team_memberships "
-                "where user_id = :u and role = 'admin' and status = 'active' limit 1"
+                "select is_platform_admin from control.users where id = :u"
             ),
             {"u": str(auth.user_id)},
         )
     ).first()
-    if row is None:
+    if row is None or not bool(row[0]):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
-                            detail="cluster admin required")
+                            detail="platform admin required")
 
 
 async def _set_draining(value: bool, note: str | None) -> int:
