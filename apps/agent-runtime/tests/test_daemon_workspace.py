@@ -61,6 +61,26 @@ def test_guard_detects_deleted_workspace(tmp_path: Path) -> None:
     assert guard.verify_unchanged() is False
 
 
+def test_symlink_switch_is_detected_without_host_symlink_support(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows 无法建 symlink 时，仍验证复查读取的是入口路径而非 canonical 自身。"""
+    from app.daemon import workspace_guard as module
+
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    guard = WorkspaceGuard(first, "device-1")
+    real = module.canonical_workspace
+
+    def fake_canonical(path: Path) -> Path:
+        return second.resolve() if Path(path) == guard.entry else real(path)
+
+    monkeypatch.setattr(module, "canonical_workspace", fake_canonical)
+    assert guard.verify_unchanged() is False
+
+
 def test_real_symlink_switch_is_detected(tmp_path: Path) -> None:
     first = tmp_path / "first"
     second = tmp_path / "second"

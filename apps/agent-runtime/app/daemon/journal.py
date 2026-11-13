@@ -57,15 +57,28 @@ class Journal:
         self.root = Path(root)
         self.assignment_dir = self.root / "assignments"
         self.outbox_dir = self.root / "outbox"
+        self.control_dir = self.root / "control_outbox"
         self.assignment_dir.mkdir(parents=True, exist_ok=True)
         self.outbox_dir.mkdir(parents=True, exist_ok=True)
+        self.control_dir.mkdir(parents=True, exist_ok=True)
 
     # -- offer 记录 -----------------------------------------------------
     def record_offer(self, offer: dict[str, Any]) -> bool:
-        """幂等：已存在返回 False，调用方不得二次启动执行。"""
+        """幂等：已存在返回 False；重试 offer 的新 epoch/attempt 要更新。"""
         assignment_id = str(offer["assignment_id"])
         path = self.assignment_dir / f"{assignment_id}.json"
         if path.exists():
+            record = self._read(path) or {}
+            changed = False
+            for field in ("lease_epoch", "attempt_no", "command_key", "expires_at",
+                          "workspace_identity_hash"):
+                value = offer.get(field)
+                if value is not None and record.get(field) != value:
+                    record[field] = value
+                    changed = True
+            if changed:
+                record["updated_at"] = _now()
+                _atomic_write(path, record)
             return False
         record: dict[str, Any] = {
             "assignment_id": assignment_id,
@@ -115,6 +128,35 @@ class Journal:
 
     def ack_event(self, assignment_id: str, source_sequence: int) -> None:
         path = self.outbox_dir / assignment_id / f"{int(source_sequence):08d}.json"
+        path.unlink(missing_ok=True)
+
+    # -- terminal control outbox ----------------------------------------
+    def enqueue_control(
+        self, assignment_id: str, kind: str, frame: dict[str, Any]
+    ) -> Path:
+        """final / cancel_ack 先 fsync，ack 后才删除；不允许写 Prompt 明文。"""
+        if kind not in {"final", "cancel"}:
+            raise ValueError(f"unsupported control frame kind: {kind}")
+        safe = {
+            key: value
+            for key, value in frame.items()
+            if key not in {"prompt", "prompt_ciphertext", "content"}
+        }
+        path = self.control_dir / assignment_id / f"{kind}.json"
+        _atomic_write(path, safe)
+        return path
+
+    def pending_controls(self) -> list[tuple[str, str, dict[str, Any]]]:
+        """返回 (assignment_id, kind, frame)，按目录/文件名稳定排序。"""
+        result: list[tuple[str, str, dict[str, Any]]] = []
+        for path in sorted(self.control_dir.glob("*/*.json")):
+            frame = self._read(path)
+            if frame is not None:
+                result.append((path.parent.name, path.stem, frame))
+        return result
+
+    def ack_control(self, assignment_id: str, kind: str) -> None:
+        path = self.control_dir / assignment_id / f"{kind}.json"
         path.unlink(missing_ok=True)
 
     @staticmethod

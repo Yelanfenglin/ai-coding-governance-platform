@@ -43,7 +43,10 @@ def identity_hash(canonical: Path, device_id: str | UUID) -> str:
 
 class WorkspaceGuard:
     def __init__(self, workspace: Path, device_id: str | UUID) -> None:
-        self.canonical = canonical_workspace(workspace)
+        # `entry` 是 daemon 实际使用的入口路径；只复查 canonical 自身会漏掉
+        # symlink 改指向或同路径目录替换。
+        self.entry = Path(workspace)
+        self.canonical = canonical_workspace(self.entry)
         self.device_id = str(device_id)
         self.identity = identity_hash(self.canonical, self.device_id)
 
@@ -54,7 +57,7 @@ class WorkspaceGuard:
     def verify_unchanged(self) -> bool:
         """执行后复查：目录被删、被替换、symlink 改指向都返回 False。"""
         try:
-            current = canonical_workspace(self.canonical)
+            current = canonical_workspace(self.entry)
         except WorkspaceIdentityError:
             return False
         return (

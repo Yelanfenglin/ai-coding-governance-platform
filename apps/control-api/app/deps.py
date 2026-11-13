@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from uuid import UUID
 
-from fastapi import Cookie, Depends, Header, HTTPException, status
+from fastapi import Cookie, Depends, Header, HTTPException, Request, status
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -46,16 +46,24 @@ async def current_auth(
     )
 
 
-async def require_csrf(
-    auth: AuthContext = Depends(current_auth),
-    x_csrf_token: str | None = Header(default=None, alias=CSRF_HEADER),
-    control_csrf: str | None = Cookie(default=None, alias=CSRF_COOKIE),
+def _verify_csrf(
+    auth: AuthContext,
+    x_csrf_token: str | None,
+    control_csrf: str | None,
 ) -> AuthContext:
     if not x_csrf_token or not control_csrf or x_csrf_token != control_csrf:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="csrf token missing or mismatched")
     if token_hash(x_csrf_token) != auth.csrf_hash:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="csrf token invalid")
     return auth
+
+
+async def require_csrf(
+    auth: AuthContext = Depends(current_auth),
+    x_csrf_token: str | None = Header(default=None, alias=CSRF_HEADER),
+    control_csrf: str | None = Cookie(default=None, alias=CSRF_COOKIE),
+) -> AuthContext:
+    return _verify_csrf(auth, x_csrf_token, control_csrf)
 
 
 async def current_teams(
@@ -82,10 +90,17 @@ def require_team_role(required: str):
     """
 
     async def _check(
+        request: Request,
         team_id: UUID,
         auth: AuthContext = Depends(current_auth),
+        x_csrf_token: str | None = Header(default=None, alias=CSRF_HEADER),
+        control_csrf: str | None = Cookie(default=None, alias=CSRF_COOKIE),
         session: AsyncSession = Depends(get_session),
     ) -> AuthContext:
+        # Session-backed state changes must present the CSRF token. GET/HEAD/OPTIONS
+        # stay readable without it; webhooks and device WSS use separate auth paths.
+        if request.method.upper() not in {"GET", "HEAD", "OPTIONS"}:
+            _verify_csrf(auth, x_csrf_token, control_csrf)
         row = (
             await session.execute(
                 text(

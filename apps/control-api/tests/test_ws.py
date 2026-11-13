@@ -144,11 +144,12 @@ def test_final_ack_carries_assignment_id(monkeypatch) -> None:
             assert ws.receive_json()["type"] == "hello_ack"
             ws.send_json({
                 "type": "assignment.final", "assignment_id": assignment_id,
-                "lease_epoch": 1, "succeeded": True,
+                "request_id": "req-final-1", "lease_epoch": 1, "succeeded": True,
             })
             frame = ws.receive_json()
             assert frame["type"] == "final_ack"
             assert frame["assignment_id"] == assignment_id
+            assert frame["request_id"] == "req-final-1"
 
 
 def test_hello_ack_carries_generation_and_capabilities(monkeypatch) -> None:

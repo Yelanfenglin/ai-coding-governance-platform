@@ -70,3 +70,31 @@ def test_reopening_journal_keeps_records(tmp_path: Path) -> None:
 def test_mark_unknown_assignment_raises(tmp_path: Path) -> None:
     with pytest.raises(KeyError):
         Journal(tmp_path).mark("missing", "running")
+
+
+def test_retried_offer_updates_lease_epoch(tmp_path: Path) -> None:
+    journal = Journal(tmp_path)
+    assert journal.record_offer(_offer()) is True
+    assert journal.record_offer(_offer(lease_epoch=9, attempt_no=4)) is False
+    record = journal.load("a-1")
+    assert record["lease_epoch"] == 9
+    assert record["attempt_no"] == 4
+    assert record["state"] == "received"
+
+
+def test_control_outbox_is_stable_and_never_stores_prompt(tmp_path: Path) -> None:
+    journal = Journal(tmp_path)
+    frame = {
+        "type": "assignment.final",
+        "assignment_id": "a-1",
+        "lease_epoch": 2,
+        "succeeded": True,
+        "prompt": "SECRET-PROMPT-PLAINTEXT",
+    }
+    journal.enqueue_control("a-1", "final", frame)
+    raw = (tmp_path / "control_outbox" / "a-1" / "final.json").read_text(encoding="utf-8")
+    assert "SECRET-PROMPT-PLAINTEXT" not in raw
+    pending = journal.pending_controls()
+    assert [(assignment, kind) for assignment, kind, _ in pending] == [("a-1", "final")]
+    journal.ack_control("a-1", "final")
+    assert journal.pending_controls() == []

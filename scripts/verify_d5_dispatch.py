@@ -22,6 +22,7 @@ import uuid
 from pathlib import Path
 
 import websockets
+from control_e2e import apply_csrf, encrypted_prompt_fixture
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -89,6 +90,7 @@ def post_json(base: str, path: str, body: dict, cookie: str | None = None) -> tu
     headers = {"Content-Type": "application/json"}
     if cookie:
         headers["Cookie"] = cookie
+    headers = apply_csrf(headers, "POST", cookie=cookie)
     req = urllib.request.Request(base + path, data=json.dumps(body).encode(),
                                  headers=headers, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -155,6 +157,9 @@ def main() -> int:
              f"from app.security import hash_password; print(hash_password({PASSWORD!r}))"],
             capture_output=True, text=True, timeout=60)
         phash = h.stdout.strip()
+        ciphertext_hex, nonce_hex, key_version = encrypted_prompt_fixture()
+        ciphertext_sql = f"decode('{ciphertext_hex}','hex')"
+        nonce_sql = f"decode('{nonce_hex}','hex')"
         fixture = f"""
 insert into control.organizations (id, slug, name) values ('{org}','{ORG_SLUG}','D5D Verify');
 insert into control.teams (id, org_id, slug, name) values ('{team}','{org}','{TEAM_SLUG}','D5D Team');
@@ -170,7 +175,7 @@ insert into control.tickets (
   prompt_ciphertext, prompt_nonce, prompt_key_version, prompt_hash, prompt_expires_at,
   policy_version, idempotency_key, request_hash)
   values ('{ticket}','{team}','{project}','{conv}','{user}','QUEUED','inline',
-          decode('00','hex'), decode('00','hex'), 1, 'h', now() + interval '30 days',
+          {ciphertext_sql}, {nonce_sql}, {key_version}, 'h', now() + interval '30 days',
           'v1','d5d-ticket-1','r1');
 insert into control.devices (id, owner_id, machine_label, public_key)
   values ('{device}','{user}','d5d-device','{public}');
@@ -207,6 +212,9 @@ insert into control.event_stream_cursors (stream_id, next_sequence) values ('{ti
 
         code, first = post_json(args.base_url, dispatch_path, body, cookie)
         checks.append(("open gate dispatch -> 201", code == 201 and not first.get("reused")))
+        if code != 201:
+            print("dispatch failed:", code, first, file=sys.stderr)
+            return 1
         assignment_id = first.get("assignment_id")
 
         code, again = post_json(args.base_url, dispatch_path, body, cookie)
@@ -245,7 +253,7 @@ insert into control.event_stream_cursors (stream_id, next_sequence) values ('{ti
                             and repeat.get("already") is True))
 
                 await ws.send(json.dumps({"type": "ack", "assignment_id": assignment_id,
-                                          "events": [
+                                          "lease_epoch": 1, "events": [
                                               {"event_id": str(uuid.uuid4()), "sequence": 1,
                                                "type": "daemon.step", "payload": {"n": 1}},
                                               {"event_id": str(uuid.uuid4()), "sequence": 2,

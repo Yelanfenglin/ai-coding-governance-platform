@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 
 MAX_DIFF_BYTES = 1_000_000
@@ -59,16 +59,24 @@ class Snapshot(Mapping[str, bytes]):
         return len(self._files)
 
 
-def snapshot(root: Path, *, exclude: Path | None = None) -> Snapshot:
+def snapshot(
+    root: Path, *, exclude: Path | Iterable[Path] | None = None
+) -> Snapshot:
     """采集 workspace 文本快照。
 
-    `exclude` 用于排除 journal 目录——daemon 自己会往里写 assignment/outbox，
-    不排除的话 diff 会把 journal 变更也算成「代码变更」。
+    `exclude` 用于排除 daemon 自己的 assignment/outbox/control/state 目录；
+    可以传单路径或路径集合。不能用 journal root 本身，否则 workspace 与
+    journal 同目录时会把整个工作区都排除掉。
     """
     base = Path(root).resolve()
     if not base.exists():
         return Snapshot()
-    skip = exclude.resolve() if exclude is not None else None
+    if exclude is None:
+        skips: list[Path] = []
+    elif isinstance(exclude, Path):
+        skips = [exclude.resolve()]
+    else:
+        skips = [Path(item).resolve() for item in exclude]
     files: dict[str, bytes] = {}
     notes: list[str] = []
     omitted: set[str] = set()
@@ -94,7 +102,7 @@ def snapshot(root: Path, *, exclude: Path | None = None) -> Snapshot:
             notes.append(f"path outside workspace skipped: {rel}")
             omitted.add(rel)
             continue
-        if skip is not None and (resolved == skip or skip in resolved.parents):
+        if any(resolved == skip or skip in resolved.parents for skip in skips):
             continue
         if path.suffix.lower() not in TEXT_SUFFIXES and path.name not in {".gitignore", ".env"}:
             continue

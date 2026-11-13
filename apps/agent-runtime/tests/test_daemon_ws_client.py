@@ -128,9 +128,10 @@ async def test_handle_offer_runs_claim_execute_ack_final(tmp_path: Path) -> None
     assert client.journal.pending_events("a-1") == []
 
 
-async def test_duplicate_offer_does_not_skip_claim_but_records_once(tmp_path: Path) -> None:
+async def test_duplicate_offer_is_deduplicated(tmp_path: Path) -> None:
     client, ws = _client(tmp_path)
     sent: list[dict] = []
+    runs = [0]
 
     async def fake_request(_ws, payload, _key):
         sent.append(payload)
@@ -139,16 +140,19 @@ async def test_duplicate_offer_does_not_skip_claim_but_records_once(tmp_path: Pa
         return {"type": "final_ack", "assignment_id": "a-1"}
 
     async def runner(_args, **_kwargs):
+        runs[0] += 1
         return 0
 
     client._request = fake_request  # type: ignore[method-assign]
     client._runner = runner
     offer = _offer(client)
 
-    await client._handle_offer(ws, offer)
-    await client._handle_offer(ws, offer)
-    # 两次都会 claim（拿回旧 claim），但 journal 只有一条记录
-    assert [p["type"] for p in sent].count("claim") == 2
+    await asyncio.gather(
+        client._handle_offer(ws, offer),
+        client._handle_offer(ws, offer),
+    )
+    assert [p["type"] for p in sent].count("claim") == 1
+    assert runs == [1], "同一 assignment 并发 offer 只能执行一次"
     assert len(list((tmp_path / "assignments").glob("*.json"))) == 1
 
 
@@ -436,3 +440,74 @@ async def test_handshake_goaway_raises_with_reconnect_delay(tmp_path: Path) -> N
     with pytest.raises(RuntimeError, match="draining"):
         await client._handshake(ws)
     assert client._reconnect_delay == 3.0
+
+
+async def test_request_id_prevents_late_frame_crosstalk(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+    task = asyncio.create_task(client._request(
+        ws, {"type": "claim", "assignment_id": "a-1", "lease_epoch": 1}, "a-1"
+    ))
+    await asyncio.sleep(0)
+    request_id = str(ws.sent[0]["request_id"])
+
+    late = FakeSocket([
+        {"type": "final_ack", "request_id": "stale-request",
+         "assignment_id": "a-1", "ok": True}
+    ])
+    await client._receive_loop(late)
+    assert not task.done(), "不同 request_id 的迟到帧不得完成当前请求"
+
+    current = FakeSocket([
+        {"type": "claim_ack", "request_id": request_id,
+         "assignment_id": "a-1", "already": False}
+    ])
+    await client._receive_loop(current)
+    assert (await task)["type"] == "claim_ack"
+
+
+async def test_final_outbox_is_replayed_on_reconnect(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+    client.journal.record_offer({"assignment_id": "a-1", "lease_epoch": 2})
+    frame = {
+        "type": "assignment.final",
+        "assignment_id": "a-1",
+        "lease_epoch": 2,
+        "succeeded": True,
+        "summary": None,
+    }
+    client.journal.enqueue_control("a-1", "final", frame)
+    sent: list[dict] = []
+
+    async def fake_request(_ws, payload, _key):
+        sent.append(payload)
+        return {"type": "final_ack", "assignment_id": "a-1", "ok": True}
+
+    client._request = fake_request  # type: ignore[method-assign]
+    await client._flush_outbox(ws)
+
+    assert [p["type"] for p in sent] == ["assignment.final"]
+    assert client.journal.pending_controls() == []
+    assert client.journal.load("a-1")["state"] == "finished"
+
+
+async def test_cancel_outbox_is_acked_and_cleared(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+    client.journal.record_offer({"assignment_id": "a-1", "lease_epoch": 2})
+    frame = {
+        "type": "cancel_ack",
+        "assignment_id": "a-1",
+        "lease_epoch": 2,
+    }
+    client.journal.enqueue_control("a-1", "cancel", frame)
+    sent: list[dict] = []
+
+    async def fake_request(_ws, payload, _key):
+        sent.append(payload)
+        return {"type": "cancel_ack", "assignment_id": "a-1", "ok": True}
+
+    client._request = fake_request  # type: ignore[method-assign]
+    await client._flush_outbox(ws)
+
+    assert [p["type"] for p in sent] == ["cancel_ack"]
+    assert client.journal.pending_controls() == []
+    assert client.journal.load("a-1")["state"] == "cancelled"

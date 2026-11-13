@@ -21,6 +21,7 @@ import uuid
 from pathlib import Path
 
 import websockets
+from control_e2e import apply_csrf, encrypted_prompt_fixture
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -85,9 +86,12 @@ def post_json(base: str, path: str, body: dict, cookie: str) -> tuple[int, dict]
     import urllib.error
     import urllib.request
 
+    headers = apply_csrf(
+        {"Content-Type": "application/json", "Cookie": cookie}, "POST", cookie=cookie
+    )
     req = urllib.request.Request(
         base + path, data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json", "Cookie": cookie}, method="POST")
+        headers=headers, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(req, timeout=10) as response:
@@ -147,6 +151,9 @@ def main() -> int:
              f"from app.security import hash_password; print(hash_password({PASSWORD!r}))"],
             capture_output=True, text=True, timeout=60)
         phash = h.stdout.strip()
+        ciphertext_hex, nonce_hex, key_version = encrypted_prompt_fixture()
+        ciphertext_sql = f"decode('{ciphertext_hex}','hex')"
+        nonce_sql = f"decode('{nonce_hex}','hex')"
         fixture = f"""
 insert into control.organizations (id, slug, name) values ('{org}','{ORG_SLUG}','D5R Verify');
 insert into control.teams (id, org_id, slug, name) values ('{team}','{org}','{TEAM_SLUG}','D5R Team');
@@ -163,10 +170,10 @@ insert into control.tickets (
   policy_version, idempotency_key, request_hash)
   values
    ('{ticket}','{team}','{project}','{conv}','{user}','QUEUED','inline',
-    decode('00','hex'), decode('00','hex'), 1, 'h1', now() + interval '30 days',
+    {ciphertext_sql}, {nonce_sql}, {key_version}, 'h1', now() + interval '30 days',
     'v1','d5r-t1','r1'),
    ('{ticket2}','{team}','{project}','{conv}','{user}','QUEUED','inline',
-    decode('00','hex'), decode('00','hex'), 1, 'h2', now() + interval '30 days',
+    {ciphertext_sql}, {nonce_sql}, {key_version}, 'h2', now() + interval '30 days',
     'v1','d5r-t2','r2');
 insert into control.devices (id, owner_id, machine_label, public_key)
   values ('{device}','{user}','d5r-device','{public}');

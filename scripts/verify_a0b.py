@@ -155,6 +155,7 @@ insert into control.devices (id, owner_id, machine_label, public_key)
   values ('{device}','{user}','a0b-device','{public}');
 insert into control.device_team_grants (team_id, device_id, granted_by)
   values ('{team}','{device}','{user}');
+update control.users set is_platform_admin = true where id = '{user}';
 """)
 
         jar = http.cookiejar.CookieJar()
@@ -260,6 +261,7 @@ insert into control.device_team_grants (team_id, device_id, granted_by)
                 await daemon_task
             except (asyncio.CancelledError, Exception):
                 pass
+        psql(f"update control.users set is_platform_admin = false where email = '{EMAIL}';")
         psql("update control.cluster_meta set draining = false, "
              "dispatch_enabled = false where id;")
         try:

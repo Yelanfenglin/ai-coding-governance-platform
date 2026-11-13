@@ -17,6 +17,8 @@ import urllib.error
 import urllib.request
 import uuid
 
+from control_e2e import apply_csrf
+
 PASSWORD = "D4Prompts#2026"
 ORG_SLUG = "a0a-d4p-verify"
 TEAM_SLUGS = ("d4p-a", "d4p-b")
@@ -63,6 +65,7 @@ def _call(op: urllib.request.OpenerDirector, base: str, method: str, path: str,
           body: dict | None = None) -> tuple[int, dict]:
     data = json.dumps(body).encode() if body is not None else None
     headers = {"Content-Type": "application/json"} if body is not None else {}
+    headers = apply_csrf(headers, method, opener=op)
     req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
     try:
         with op.open(req, timeout=10) as response:

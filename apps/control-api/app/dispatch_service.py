@@ -461,7 +461,7 @@ async def cancel_ack(
             text(
                 "select ticket_id, state, lease_epoch from control.assignments "
                 "where id = :a and team_id = :t and device_id = :d and lease_epoch = :e "
-                "  and state in ('INTERRUPTED', 'RUNNING', 'CLAIMED')"
+                "  and state in ('INTERRUPTED', 'RUNNING', 'CLAIMED', 'CANCELLED')"
             ),
             {"a": str(assignment_id), "t": str(team_id), "d": str(device_id),
              "e": int(lease_epoch)},
@@ -469,7 +469,10 @@ async def cancel_ack(
     ).first()
     if row is None:
         return {"ok": False, "code": 409, "detail": "stale lease epoch or nothing to cancel"}
-    ticket_id = row[0]
+    ticket_id, state = row[0], str(row[1])
+    if state == "CANCELLED":
+        # 终态 outbox 在 ack 丢失后会重发；服务端必须幂等确认，不能回 409。
+        return {"ok": True, "already": True, "ticket_id": str(ticket_id)}
 
     changed = (
         await session.execute(
@@ -524,7 +527,7 @@ async def finalize_assignment(
             text(
                 "select ticket_id, state, lease_epoch from control.assignments "
                 "where id = :a and team_id = :t and device_id = :d and lease_epoch = :e "
-                "  and state in ('CLAIMED', 'RUNNING')"
+                "  and state in ('CLAIMED', 'RUNNING', 'FINISHED', 'FAILED')"
             ),
             {"a": str(assignment_id), "t": str(team_id), "d": str(device_id),
              "e": int(lease_epoch)},
@@ -533,7 +536,11 @@ async def finalize_assignment(
     if row is None:
         return {"ok": False, "code": 409,
                 "detail": "stale lease epoch or assignment is not active"}
-    ticket_id = row[0]
+    ticket_id, state = row[0], str(row[1])
+    if state in ("FINISHED", "FAILED"):
+        # 终态 outbox 在 ack 丢失后会重发；同 epoch 的重复 final 必须幂等确认。
+        return {"ok": True, "already": True, "ticket_id": str(ticket_id),
+                "status": "COMPLETED" if state == "FINISHED" else "FAILED"}
 
     next_assignment = "FINISHED" if succeeded else "FAILED"
     next_ticket = "COMPLETED" if succeeded else "FAILED"

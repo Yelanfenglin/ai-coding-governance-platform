@@ -7,6 +7,24 @@
 
 ![系统架构](docs/images/architecture.svg)
 
+> 仓库当前主线已扩展为 A0a–A1b 多租户控制面：登录/RBAC、项目/工单、派工/WSS、daemon 执行、事件时间线、Diff 工件、审批、自动化规则与 Git webhook。下方「运行观测与优化」保留的是早期本地单用户工作台说明。
+
+## 当前主线快速验证
+
+```bash
+cp .env.example .env
+cp apps/rag-api/.env.example apps/rag-api/.env
+# 按 .env.example 设置 POSTGRES_PASSWORD、CONTROL_PROMPT_KEY 等必填项
+docker network create rag-milvus-net
+docker compose up -d --build
+python scripts/verify_all.py
+python scripts/verify_all.py --with-e2e
+```
+
+首次迁移后，派工门禁需要外部注入 `CONTROL_EXPECTED_INCARNATION`（取 `control.cluster_meta.incarnation_id`）；留空时系统会 fail-closed，不派工。会话登录后，所有非 GET 请求必须把登录响应中的 `csrf_token` 放入 `X-CSRF-Token`。
+
+设备 daemon 的常驻入口为 `python -m app.daemon`（或安装包后的 `agent-daemon`），需要 `AGENT_DAEMON_WS_URL`、`AGENT_DAEMON_DEVICE_ID`、`AGENT_DAEMON_JOURNAL_DIR`、设备私钥与 `AGENT_DAEMON_WORKSPACE`。详见 `apps/agent-runtime/app/daemon/config.py`。
+
 ## 运行观测与优化
 
 **Prometheus / Grafana 指标告警 · Loki 日志 · OpenTelemetry / Phoenix 调用追踪**

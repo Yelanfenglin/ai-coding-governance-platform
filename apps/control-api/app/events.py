@@ -80,6 +80,21 @@ async def append_ticket_event(
     `source_sequence` 是 daemon 侧序号，只用于缺口检测；服务端 `ticket_sequence`
     始终由 event_stream_cursors 在同一事务内分配，两者互不替代。
     """
+    # daemon outbox 可能在 ack 丢失后重发同一批事件；先按 source_event_id
+    # 查重，避免撞 unique(ticket_id, source_event_id) 并打断 WSS。
+    if source_event_id:
+        existing = (
+            await session.execute(
+                text(
+                    "select ticket_sequence from control.ticket_events "
+                    "where ticket_id = :ticket and source_event_id = :source"
+                ),
+                {"ticket": str(ticket_id), "source": source_event_id},
+            )
+        ).first()
+        if existing is not None:
+            return int(existing[0])
+
     sequence = await allocate_ticket_sequence(session, ticket_id)
     await session.execute(
         text(

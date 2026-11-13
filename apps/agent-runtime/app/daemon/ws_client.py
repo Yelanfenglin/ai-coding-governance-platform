@@ -1,11 +1,12 @@
-"""daemon 的 WSS 客户端（D6-2）。
+"""daemon 的 WSS 客户端（D6-2 / A0b）。
 
-状态机：connect → challenge → hello(PoP) → hello_ack → heartbeat 任务 → 收帧循环。
+状态机：connect → challenge → hello(PoP) → hello_ack → heartbeat → 收帧循环。
 
-offer 的严格顺序（不可调换）：
-    record_offer(fsync) → claim → execute(run_once) → 事件 ack → assignment.final
-
-收帧循环只做分发，执行放到独立 task，否则执行期间收不到 cancel.request。
+可靠性约束：
+- 每个请求带唯一 `request_id`，响应必须带相同 ID 且类型匹配；迟到帧不会串台；
+- final / cancel_ack 先写独立 control outbox，收到 ack 才删除，重连自动补发；
+- 同一 assignment 并发 offer 只执行一次；
+- 工作区快照和执行入口都使用启动时固化的 canonical 路径。
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import json
 import secrets
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
 import websockets
@@ -33,6 +35,17 @@ from .workspace_guard import WorkspaceGuard
 MAX_BACKOFF_SECONDS = 30.0
 REQUEST_TIMEOUT_SECONDS = 30.0
 
+ACK_TYPES = frozenset(
+    {"claim_ack", "ack_ack", "final_ack", "cancel_ack", "artifact_ack", "error"}
+)
+EXPECTED_RESPONSES: dict[str, frozenset[str]] = {
+    "claim": frozenset({"claim_ack", "error"}),
+    "ack": frozenset({"ack_ack", "error"}),
+    "artifact.upload": frozenset({"artifact_ack", "error"}),
+    "assignment.final": frozenset({"final_ack", "error"}),
+    "cancel_ack": frozenset({"cancel_ack", "error"}),
+}
+
 
 def _b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
@@ -40,6 +53,13 @@ def _b64url(raw: bytes) -> str:
 
 def _b64url_decode(text: str) -> bytes:
     return base64.b64decode(text + "=" * (-len(text) % 4), altchars=b"-_", validate=True)
+
+
+@dataclass
+class _PendingRequest:
+    future: asyncio.Future[dict[str, Any]]
+    expected: frozenset[str]
+    assignment_id: str
 
 
 class DeviceClient:
@@ -60,8 +80,9 @@ class DeviceClient:
         self._args_factory = args_factory
         self._connect = connect or websockets.connect
         self._send_lock = asyncio.Lock()
-        self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._pending: dict[str, _PendingRequest] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
+        self._inflight: set[str] = set()
         self._tasks: set[asyncio.Task[Any]] = set()
         self._heartbeat_interval = 20.0
         self.hello_ack: dict[str, Any] | None = None
@@ -78,7 +99,6 @@ class DeviceClient:
         while True:
             try:
                 await self.run_session()
-                # 正常结束也要退避；goaway 用服务端指定的 reconnect_after_ms。
                 delay = max(backoff, self._reconnect_delay)
                 self._reconnect_delay = 0.0
                 await asyncio.sleep(delay)
@@ -97,7 +117,6 @@ class DeviceClient:
             self._draining = False
             await self._handshake(ws)
             heartbeat = asyncio.create_task(self._heartbeat_loop(ws))
-            # 收帧循环必须先跑起来：flush_outbox / _request 的响应都靠它来 resolve。
             receiver = asyncio.create_task(self._receive_loop(ws))
             drain_watcher = asyncio.create_task(self._drain_on_goaway(ws, receiver))
             try:
@@ -114,6 +133,9 @@ class DeviceClient:
                         await task
                 for task in list(self._tasks):
                     task.cancel()
+                for task in list(self._tasks):
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
 
     async def _drain_on_goaway(self, ws: Any, receiver: asyncio.Task) -> None:
         """goaway：停止接新 offer -> 等在途任务收口 -> 主动关连接 -> 重连。"""
@@ -156,7 +178,6 @@ class DeviceClient:
         })
         ack = json.loads(await ws.recv())
         if ack.get("type") == "goaway":
-            # 服务端正在 drain，握手阶段就回 goaway：按指定延迟退避重连。
             self._goaway_info = ack
             self._reconnect_delay = max(
                 0.5, float(ack.get("reconnect_after_ms", 1000)) / 1000.0
@@ -164,7 +185,6 @@ class DeviceClient:
             raise RuntimeError(f"server is draining: {ack.get('reason')}")
         if ack.get("type") != "hello_ack":
             raise RuntimeError(f"handshake rejected: {ack}")
-        # 滚动发布时可能连到还没升版本的旧实例：它没有版本字段，按 v1 能力运行。
         if "protocol_version" in ack:
             server_version = int(ack["protocol_version"])
             min_supported = int(ack.get("min_supported_protocol_version") or 1)
@@ -199,19 +219,36 @@ class DeviceClient:
                 self._goaway_info = message
                 self._goaway.set()
             elif kind == "offer":
-                # drain 之后不再接新任务；服务端此时也已被 dispatch_gate 拦住。
-                if not self._draining:
+                assignment_id = str(message.get("assignment_id") or "")
+                if not self._draining and assignment_id not in self._inflight:
                     self._spawn(self._handle_offer(ws, message))
             elif kind == "cancel.request":
                 event = self._cancel_events.get(str(message.get("assignment_id") or ""))
                 if event is not None:
                     event.set()
-            elif kind in (
-                "claim_ack", "ack_ack", "final_ack", "cancel_ack", "artifact_ack", "error"
-            ):
-                future = self._pending.pop(str(message.get("assignment_id") or ""), None)
-                if future is not None and not future.done():
-                    future.set_result(message)
+            elif kind in ACK_TYPES:
+                self._resolve_response(message)
+
+    def _resolve_response(self, message: dict[str, Any]) -> None:
+        kind = str(message.get("type") or "")
+        request_id = str(message.get("request_id") or "")
+        assignment_id = str(message.get("assignment_id") or "")
+        pending = self._pending.get(request_id) if request_id else None
+        if pending is not None and kind in pending.expected:
+            self._pending.pop(request_id, None)
+            if not pending.future.done():
+                pending.future.set_result(message)
+            return
+        if request_id:
+            # 迟到、重复或伪造的 request_id 一律忽略，不让它串到当前请求。
+            return
+        # 兼容不回显 request_id 的 v1 服务端：只按 assignment_id + 期望帧类型匹配。
+        for key, candidate in list(self._pending.items()):
+            if candidate.assignment_id == assignment_id and kind in candidate.expected:
+                self._pending.pop(key, None)
+                if not candidate.future.done():
+                    candidate.future.set_result(message)
+                return
 
     def _spawn(self, coro: Awaitable[None]) -> None:
         task = asyncio.create_task(coro)  # type: ignore[arg-type]
@@ -221,11 +258,14 @@ class DeviceClient:
     # -- offer 处理 -----------------------------------------------------
     async def _handle_offer(self, ws: Any, offer: dict[str, Any]) -> None:
         assignment_id = str(offer["assignment_id"])
+        if assignment_id in self._inflight:
+            return
+        self._inflight.add(assignment_id)
         epoch = int(offer.get("lease_epoch", 1))
-        # 先 fsync 再 claim；重复 offer 仍要 claim（拿回旧 claim），但已终态的不要再执行。
         self.journal.record_offer(offer)
         existing = self.journal.load(assignment_id) or {}
-        already_terminal = existing.get("state") in ("finished", "failed")
+        if existing.get("state") in ("finished", "failed", "cancelled"):
+            return
         cancel_event = asyncio.Event()
         self._cancel_events[assignment_id] = cancel_event
         try:
@@ -234,24 +274,25 @@ class DeviceClient:
                 {"type": "claim", "assignment_id": assignment_id, "lease_epoch": epoch},
                 assignment_id,
             )
-            if claim.get("type") != "claim_ack" or already_terminal:
+            if claim.get("type") != "claim_ack":
                 return
             self.journal.mark(assignment_id, "claimed")
 
             events: list[dict[str, Any]] = []
             problems: list[str] = []
-
-            # A0b canonical 工作区身份锁：offer 带的 identity_hash 必须与本机
-            # canonical realpath 算出的值一致。不一致绝不碰本地代码，但仍走
-            # claim→final(failed)，让服务端收敛，而不是留一个 OFFERED 僵尸。
-            workspace_ok = self._workspace_guard.matches(
-                offer.get("workspace_identity_hash")
+            workspace = self._workspace_guard.canonical
+            exclude = (
+                self.journal.assignment_dir,
+                self.journal.outbox_dir,
+                self.journal.control_dir,
+                self.journal.root / "state",
             )
-            if not workspace_ok:
+            canonical_offer = {**offer, "workspace": str(workspace)}
+
+            if not self._workspace_guard.matches(offer.get("workspace_identity_hash")):
                 problems.append("workspace_identity_mismatch")
                 succeeded = False
             else:
-
                 def sink(event: object) -> None:
                     sequence = len(events) + 1
                     record = {
@@ -264,11 +305,11 @@ class DeviceClient:
                     events.append(record)
                     self.journal.enqueue_event(assignment_id, record)
 
-                before = snapshot(self.config.workspace, exclude=self.journal.root)
+                before = snapshot(workspace, exclude=exclude)
                 try:
                     result = await execute_offer(
                         self.journal,
-                        offer,
+                        canonical_offer,
                         args_factory=self._args_factory,
                         runner=self._runner,
                         cancel_event=cancel_event,
@@ -279,27 +320,18 @@ class DeviceClient:
                 except Exception:  # noqa: BLE001 - 执行异常也要走 final
                     succeeded = False
 
-                # 执行期间工作区被替换（symlink 掉包 / 目录被换）时 diff 不可信，
-                # 既不能上传也不能宣告成功。
                 if not self._workspace_guard.verify_unchanged():
                     problems.append("workspace_changed_during_execution")
                     succeeded = False
 
-                # 执行前后对比 workspace；有变化就作为 diff 工件上传（final 之前，
-                # 此时 assignment 仍处于活跃状态，服务端才接受上传）。
-                # 上传/事件回传失败绝不能继续宣告成功：否则服务端会记录一个
-                # COMPLETED 的工单，但 Diff/事件其实从未落库。
                 if "workspace_changed_during_execution" not in problems:
-                    diff_text = collect_diff(
-                        before, snapshot(self.config.workspace, exclude=self.journal.root)
-                    )
+                    diff_text = collect_diff(before, snapshot(workspace, exclude=exclude))
                     if diff_text:
                         upload_request_id = uuid.uuid4().hex
                         uploaded = await self._upload_diff(
                             ws, assignment_id, epoch, diff_text, upload_request_id
                         )
                         if uploaded.get("type") != "artifact_ack" or uploaded.get("ok") is False:
-                            # 同一 request_id 重试，服务端按 0005 幂等去重。
                             uploaded = await self._upload_diff(
                                 ws, assignment_id, epoch, diff_text, upload_request_id
                             )
@@ -311,30 +343,43 @@ class DeviceClient:
                 if problems:
                     succeeded = False
 
-            # cancel 后服务端已把 assignment 置 INTERRUPTED，此时再发 assignment.final
-            # 会被 409 拒绝；必须走 cancel_ack 把状态收口成 CANCELLED。
             if cancel_event.is_set():
-                ack = await self._request(
-                    ws,
-                    {"type": "cancel_ack", "assignment_id": assignment_id,
-                     "lease_epoch": epoch},
-                    assignment_id,
-                )
-                if ack.get("type") == "cancel_ack":
-                    self.journal.mark(assignment_id, "cancelled")
+                frame = {
+                    "type": "cancel_ack",
+                    "assignment_id": assignment_id,
+                    "lease_epoch": epoch,
+                }
+                self.journal.enqueue_control(assignment_id, "cancel", frame)
+                await self._send_control(ws, assignment_id, "cancel", frame)
                 return
 
-            final = await self._request(
-                ws,
-                {"type": "assignment.final", "assignment_id": assignment_id,
-                 "lease_epoch": epoch, "succeeded": succeeded,
-                 "summary": {"problems": problems} if problems else None},
-                assignment_id,
-            )
-            if final.get("type") == "final_ack":
-                self.journal.mark(assignment_id, "finished" if succeeded else "failed")
+            frame = {
+                "type": "assignment.final",
+                "assignment_id": assignment_id,
+                "lease_epoch": epoch,
+                "succeeded": succeeded,
+                "summary": {"problems": problems} if problems else None,
+            }
+            self.journal.enqueue_control(assignment_id, "final", frame)
+            await self._send_control(ws, assignment_id, "final", frame)
         finally:
             self._cancel_events.pop(assignment_id, None)
+            self._inflight.discard(assignment_id)
+
+    async def _send_control(
+        self, ws: Any, assignment_id: str, kind: str, frame: dict[str, Any]
+    ) -> bool:
+        ack = await self._request(ws, frame, assignment_id)
+        expected = "cancel_ack" if kind == "cancel" else "final_ack"
+        if ack.get("type") != expected or ack.get("ok") is False:
+            return False
+        self.journal.ack_control(assignment_id, kind)
+        if kind == "cancel":
+            self.journal.mark(assignment_id, "cancelled")
+        else:
+            state = "finished" if bool(frame.get("succeeded")) else "failed"
+            self.journal.mark(assignment_id, state)
+        return True
 
     async def _upload_diff(
         self, ws: Any, assignment_id: str, epoch: int, diff_text: str, client_request_id: str
@@ -372,22 +417,15 @@ class DeviceClient:
         return True
 
     async def _flush_outbox(self, ws: Any) -> None:
-        """重连后按 outbox 顺序重发未 ack 事件。"""
+        """重连后先补事件，再补 final/cancel_ack；两者都以服务端 ack 为准。"""
         for record in self.journal.pending():
             assignment_id = str(record["assignment_id"])
             events = self.journal.pending_events(assignment_id)
-            if not events:
-                continue
-            epoch = int(record.get("lease_epoch", 1))
-            ack = await self._request(
-                ws,
-                {"type": "ack", "assignment_id": assignment_id, "lease_epoch": epoch,
-                 "events": events},
-                assignment_id,
-            )
-            if ack.get("type") == "ack_ack":
-                for event in events:
-                    self.journal.ack_event(assignment_id, int(event["sequence"]))
+            if events:
+                epoch = int(record.get("lease_epoch", 1))
+                await self._send_events(ws, assignment_id, epoch, events)
+        for assignment_id, kind, frame in self.journal.pending_controls():
+            await self._send_control(ws, assignment_id, kind, frame)
 
     # -- 发送 / 请求 ----------------------------------------------------
     async def _send(self, ws: Any, payload: dict[str, Any]) -> None:
@@ -397,12 +435,17 @@ class DeviceClient:
     async def _request(
         self, ws: Any, payload: dict[str, Any], key: str
     ) -> dict[str, Any]:
+        request_id = uuid.uuid4().hex
+        frame = {**payload, "request_id": request_id}
+        expected = EXPECTED_RESPONSES.get(
+            str(payload.get("type") or ""), ACK_TYPES
+        )
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-        self._pending[key] = future
+        self._pending[request_id] = _PendingRequest(future, expected, key)
         try:
-            await self._send(ws, payload)
+            await self._send(ws, frame)
             return await asyncio.wait_for(future, timeout=REQUEST_TIMEOUT_SECONDS)
         except TimeoutError:
             return {"type": "error", "code": 4408, "detail": "no response"}
         finally:
-            self._pending.pop(key, None)
+            self._pending.pop(request_id, None)

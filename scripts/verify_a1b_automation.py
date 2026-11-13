@@ -21,6 +21,8 @@ import uuid
 from pathlib import Path
 from urllib import error, request
 
+from control_e2e import apply_csrf
+
 ROOT = Path(__file__).resolve().parents[1]
 
 EMAIL = "a1b@verify.local"
@@ -42,6 +44,7 @@ def _http(method: str, base: str, path: str, *, body=None, cookie: str | None = 
     if body is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(body).encode()
+    headers = apply_csrf(headers, method, cookie=cookie)
     req = request.Request(base + path, data=data, headers=headers, method=method)
     opener = request.build_opener(request.ProxyHandler({}))
     try:

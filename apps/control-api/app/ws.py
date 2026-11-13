@@ -85,6 +85,11 @@ async def _has_active_grant(session: Any, device_id: str) -> bool:
     return row is not None
 
 
+def _request_id(message: dict[str, Any]) -> str:
+    """Echoed on every ack/error frame so the daemon can correlate requests."""
+    return str(message.get("request_id") or "")
+
+
 @router.websocket("/ws/devices")
 async def device_socket(ws: WebSocket) -> None:
     await ws.accept()
@@ -165,10 +170,11 @@ async def device_socket(ws: WebSocket) -> None:
             await registry.send(str(device_id), payload)
 
         async def error(message: dict[str, Any], result: dict[str, Any]) -> None:
-            # daemon 的 _pending 按 assignment_id 等待 future；error 帧缺了它就会
-            # 一直挂到 30s 超时，让「明确失败」退化成「无响应」。
+            # daemon 用 request_id + assignment_id 关联响应；缺任何一个都可能
+            # 让明确失败退化成 30 秒超时或串到下一个请求。
             await send(
                 {"type": "error",
+                 "request_id": _request_id(message),
                  "assignment_id": str(message.get("assignment_id") or ""),
                  "code": result.get("code"), "detail": result.get("detail")}
             )
@@ -222,7 +228,10 @@ async def device_socket(ws: WebSocket) -> None:
                 except (ValueError, TypeError):
                     result = {"ok": False, "code": 4400, "detail": "malformed claim"}
                 if result.get("ok"):
-                    await send({"type": "claim_ack", **result})
+                    await send({"type": "claim_ack",
+                                "request_id": _request_id(message),
+                                "assignment_id": str(message.get("assignment_id") or ""),
+                                **result})
                 else:
                     await error(message, result)
             elif kind == "ack":
@@ -239,9 +248,13 @@ async def device_socket(ws: WebSocket) -> None:
                         )
                 except (ValueError, TypeError):
                     result = {"ok": False, "code": 4400, "detail": "malformed ack"}
+                except Exception:  # noqa: BLE001 - 重发撞唯一约束也必须回帧，不能断 WSS
+                    logger.exception("ack failed")
+                    result = {"ok": False, "code": 4500, "detail": "ack failed"}
                 if result.get("ok"):
                     await send(
                         {"type": "ack_ack",
+                         "request_id": _request_id(message),
                          "assignment_id": str(message.get("assignment_id") or ""),
                          "ticket_sequences": result["ticket_sequences"]}
                     )
@@ -262,6 +275,7 @@ async def device_socket(ws: WebSocket) -> None:
                 if result.get("ok"):
                     # daemon 按 assignment_id resolve future，缺了它会一直等到超时。
                     await send({"type": "cancel_ack",
+                                "request_id": _request_id(message),
                                 "assignment_id": str(message.get("assignment_id") or ""),
                                 **result})
                 else:
@@ -295,6 +309,7 @@ async def device_socket(ws: WebSocket) -> None:
                               "detail": "artifact upload failed"}
                 if result.get("ok"):
                     await send({"type": "artifact_ack",
+                                "request_id": _request_id(message),
                                 "assignment_id": str(message.get("assignment_id") or ""),
                                 "client_request_id": message.get("client_request_id"),
                                 **result})
@@ -316,10 +331,13 @@ async def device_socket(ws: WebSocket) -> None:
                 except (ValueError, TypeError):
                     result = {"ok": False, "code": 4400,
                               "detail": "malformed assignment.final"}
+                except Exception:  # noqa: BLE001 - 终态帧失败必须回帧，不能断 WSS
+                    logger.exception("assignment.final failed")
+                    result = {"ok": False, "code": 4500,
+                              "detail": "assignment final failed"}
                 if result.get("ok"):
-                    # finalize_assignment 的成功返回里没有 assignment_id，必须补上，
-                    # 否则 daemon 的 final future 会超时、journal 终态落不下去。
                     await send({"type": "final_ack",
+                                "request_id": _request_id(message),
                                 "assignment_id": str(message.get("assignment_id") or ""),
                                 **result})
                 else:

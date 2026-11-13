@@ -61,6 +61,10 @@ SQL_CHECKS = ("verify_rls.sql", "verify_grants_matrix.sql", "verify_schema_0006.
               "verify_schema_0008.sql")
 
 E2E_CHECKS: list[tuple[str, list[str], str]] = [
+    ("A0a CSRF negatives", ["scripts/verify_a0a_csrf.py"], "agent"),
+    ("D5 dispatch gate", ["scripts/verify_d5_dispatch.py"], "agent"),
+    ("D5 retry", ["scripts/verify_d5_retry.py"], "agent"),
+    ("D5 cancel", ["scripts/verify_d5_cancel.py"], "agent"),
     ("E2E dispatch/diff", ["scripts/verify_d6_e2e.py"], "agent"),
     ("SSE stream", ["scripts/verify_sse.py"], "agent"),
     ("artifact negatives", ["scripts/verify_d6_artifact_negatives.py"], "agent"),

@@ -10,6 +10,7 @@ WebSocket，不加锁会出现帧交错。
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -62,6 +63,13 @@ class DeviceRegistry:
             except Exception:  # noqa: BLE001 - 已断开的连接直接跳过
                 pass
         return delivered
+
+    async def wait_until_empty(self, timeout: float) -> bool:
+        """等待 daemon 收到 goaway 后主动关连接；超时后再由服务端强制关闭。"""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while self._connections and time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
+        return not self._connections
 
     async def close_all(self, code: int, reason: str) -> int:
         """带连接锁关闭全部连接；先摘表再关，避免与并发 send 交错。"""

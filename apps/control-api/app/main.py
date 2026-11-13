@@ -44,10 +44,13 @@ async def lifespan(_app: FastAPI):
     # 优雅停机兜底：先通知在线设备（让 daemon 等在途任务完成），再关连接。
     # 不改 DB draining——普通重启不应把集群永久留在 drain 状态。
     with suppress(Exception):
+        drain_timeout = 30.0
         await registry.broadcast(
             {"type": "goaway", "reason": "server_shutdown",
-             "reconnect_after_ms": 1000, "drain_timeout_seconds": 30}
+             "reconnect_after_ms": 1000, "drain_timeout_seconds": drain_timeout}
         )
+        # 给在途任务时间完成 artifact/ack/final；daemon 主动关连接后再强制收口。
+        await registry.wait_until_empty(drain_timeout)
         await registry.close_all(code=4000, reason="server shutting down")
     await engine.dispose()
 

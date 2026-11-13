@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -62,7 +63,14 @@ async def _stub_session():
 
 def _run(required: str, membership: object) -> AuthContext:
     check = require_team_role(required)
-    return asyncio.run(check(team_id=uuid4(), auth=_auth(), session=_Session(membership)))
+    return asyncio.run(check(
+        request=SimpleNamespace(method="GET"),
+        team_id=uuid4(),
+        auth=_auth(),
+        x_csrf_token=None,
+        control_csrf=None,
+        session=_Session(membership),
+    ))
 
 
 def test_overview_requires_authentication() -> None:

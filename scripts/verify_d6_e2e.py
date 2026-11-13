@@ -26,6 +26,7 @@ from app.daemon.config import DaemonConfig
 from app.daemon.journal import Journal
 from app.daemon.workspace_guard import identity_hash
 from app.daemon.ws_client import DeviceClient
+from control_e2e import apply_csrf
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -128,9 +129,12 @@ def post_json(base: str, path: str, body: dict, cookie: str) -> tuple[int, dict]
     import urllib.error
     import urllib.request
 
+    headers = apply_csrf(
+        {"Content-Type": "application/json", "Cookie": cookie}, "POST", cookie=cookie
+    )
     req = urllib.request.Request(
         base + path, data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json", "Cookie": cookie}, method="POST")
+        headers=headers, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(req, timeout=10) as response:
