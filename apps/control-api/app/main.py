@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 from sqlalchemy import text
 
 from .db import SessionLocal, app_role_state, engine, set_app_role
 from .dispatch_gate import evaluate_dispatch_gate
+from .registry import registry
+from .routes.admin import router as admin_router
 from .routes.artifacts import router as artifacts_router
 from .routes.auth import router as auth_router
 from .routes.conversations import router as conversations_router
@@ -25,11 +27,20 @@ from .ws import router as ws_router
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     yield
+    # 优雅停机兜底：先通知在线设备（让 daemon 等在途任务完成），再关连接。
+    # 不改 DB draining——普通重启不应把集群永久留在 drain 状态。
+    with suppress(Exception):
+        await registry.broadcast(
+            {"type": "goaway", "reason": "server_shutdown",
+             "reconnect_after_ms": 1000, "drain_timeout_seconds": 30}
+        )
+        await registry.close_all(code=4000, reason="server shutting down")
     await engine.dispose()
 
 
 app = FastAPI(title="Control API", version="0.1.0", lifespan=lifespan)
 app.include_router(auth_router)
+app.include_router(admin_router)
 app.include_router(artifacts_router)
 app.include_router(teams_router)
 app.include_router(projects_router)
@@ -58,7 +69,10 @@ async def ready() -> dict[str, object]:
             checks.update(await app_role_state(session))
             row = (
                 await session.execute(
-                    text("select incarnation_id, dispatch_enabled from control.cluster_meta where id")
+                    text(
+                        "select incarnation_id, dispatch_enabled, draining "
+                        "from control.cluster_meta where id"
+                    )
                 )
             ).first()
             # 门禁状态必须可见：否则「容器 healthy、派工却全被拒」会成为运维盲区。
@@ -72,6 +86,9 @@ async def ready() -> dict[str, object]:
         # D3-0：登录角色若是超级用户/BYPASSRLS，RLS 全部失效，必须判为未就绪。
         if checks.get("privileged") or not checks.get("member"):
             return {"ready": False, "reason": "rls_bypass_risk", "checks": checks}
+        # 滚动发布 drain 期间必须被摘流量：不再接新派工，也不再报 ready。
+        if row and len(row) > 2 and bool(row[2]):
+            return {"ready": False, "reason": "draining", "checks": checks}
         expected = settings.expected_incarnation
         if expected and row and str(row[0]) != expected:
             return {"ready": False, "reason": "incarnation_mismatch", "checks": checks}

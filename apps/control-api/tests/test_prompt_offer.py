@@ -87,5 +87,5 @@ async def test_offer_does_not_carry_ciphertext(monkeypatch) -> None:
     assert set(offers[0]) == {
         "type", "assignment_id", "command_key", "expires_at", "ticket_id",
         "project_id", "workspace_binding_id", "lease_epoch", "attempt_no",
-        "prompt", "prompt_hash",
+        "prompt", "prompt_hash", "workspace_identity_hash",
     }

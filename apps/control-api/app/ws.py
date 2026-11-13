@@ -37,6 +37,13 @@ from .pop import (
     signing_payload,
     verify_signature,
 )
+from .protocol import (
+    CAPABILITIES,
+    CLOSE_PROTOCOL,
+    MIN_SUPPORTED_PROTOCOL_VERSION,
+    PROTOCOL_VERSION,
+    negotiate,
+)
 from .registry import registry
 
 router = APIRouter()
@@ -45,6 +52,7 @@ logger = logging.getLogger(__name__)
 CLOSE_AUTH = 4401
 CLOSE_DEVICE = 4403
 CLOSE_TIMEOUT = 4408
+CLOSE_GOAWAY = 4010
 HEARTBEAT_INTERVAL_SECONDS = 20
 HEARTBEAT_TIMEOUT_SECONDS = HEARTBEAT_INTERVAL_SECONDS * 3
 
@@ -124,14 +132,31 @@ async def device_socket(ws: WebSocket) -> None:
             if not await _has_active_grant(session, device_id):
                 await _close(ws, CLOSE_DEVICE, "device has no active team grant")
                 return
+            # N-1 兼容：不带 protocol_version 的老 daemon 按 min_supported 接受；
+            # 过老/过新/非法值必须在 PoP 验签之后拒绝，避免未认证探测。
+            negotiated, reject = negotiate(hello.get("protocol_version"))
+            if reject:
+                await _close(ws, CLOSE_PROTOCOL, reject)
+                return
             meta = (
                 await session.execute(
                     text(
-                        "select deployment_generation, incarnation_id, dispatch_enabled "
-                        "from control.cluster_meta where id"
+                        "select deployment_generation, incarnation_id, dispatch_enabled, "
+                        "       draining from control.cluster_meta where id"
                     )
                 )
             ).first()
+
+        # 滚动发布期间拒绝新连接：PoP 验签之后才回 goaway，避免未认证探测。
+        # 老测试 stub 只给三列，len 保护避免 IndexError。
+        if meta and len(meta) > 3 and bool(meta[3]):
+            await ws.send_json(
+                {"type": "goaway", "reason": "server_draining",
+                 "reconnect_after_ms": 1000, "drain_timeout_seconds": 30,
+                 "deployment_generation": int(meta[0])}
+            )
+            await _close(ws, CLOSE_GOAWAY, "server is draining")
+            return
 
         await registry.register(device_id, ws)
 
@@ -155,8 +180,11 @@ async def device_socket(ws: WebSocket) -> None:
                 "deployment_generation": int(meta[0]) if meta else None,
                 "incarnation_id": str(meta[1]) if meta else None,
                 "dispatch_enabled": bool(meta[2]) if meta else None,
+                "protocol_version": PROTOCOL_VERSION,
+                "min_supported_protocol_version": MIN_SUPPORTED_PROTOCOL_VERSION,
+                "negotiated_protocol_version": negotiated,
                 "heartbeat_interval": HEARTBEAT_INTERVAL_SECONDS,
-                "capabilities": ["heartbeat", "offer", "claim", "ack"],
+                "capabilities": list(CAPABILITIES),
             }
         )
 

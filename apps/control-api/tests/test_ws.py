@@ -14,6 +14,12 @@ import app.ws as ws_module
 from app import pop
 from app.main import app
 from app.pop import b64url_encode, signing_payload
+from app.protocol import (
+    CLOSE_PROTOCOL,
+    MIN_SUPPORTED_PROTOCOL_VERSION,
+    PROTOCOL_VERSION,
+    capabilities_are_compatible,
+)
 from app.registry import registry
 
 
@@ -244,3 +250,60 @@ def test_expired_nonce_closes_4401(monkeypatch) -> None:
             challenge = ws.receive_json()
             ws.send_json(_hello(private, str(uuid4()), challenge["server_nonce"]))
             _expect_close(ws, 4401)
+
+
+def test_hello_ack_advertises_protocol_and_capabilities(monkeypatch) -> None:
+    private, public = _keypair()
+    _patch_session(monkeypatch, (public, "active"), (1,), (7, uuid4(), False))
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/devices") as ws:
+            challenge = ws.receive_json()
+            hello = _hello(private, str(uuid4()), challenge["server_nonce"])
+            hello["protocol_version"] = PROTOCOL_VERSION
+            ws.send_json(hello)
+            ack = ws.receive_json()
+            assert ack["type"] == "hello_ack"
+            assert ack["protocol_version"] == PROTOCOL_VERSION
+            assert ack["min_supported_protocol_version"] == MIN_SUPPORTED_PROTOCOL_VERSION
+            assert ack["negotiated_protocol_version"] == PROTOCOL_VERSION
+            assert capabilities_are_compatible(ack["capabilities"])
+            assert "goaway" in ack["capabilities"]
+
+
+def test_n1_daemon_without_version_field_still_connects(monkeypatch) -> None:
+    private, public = _keypair()
+    _patch_session(monkeypatch, (public, "active"), (1,), (7, uuid4(), False))
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/devices") as ws:
+            challenge = ws.receive_json()
+            ws.send_json(_hello(private, str(uuid4()), challenge["server_nonce"]))
+            ack = ws.receive_json()
+            assert ack["type"] == "hello_ack"
+            assert ack["negotiated_protocol_version"] == MIN_SUPPORTED_PROTOCOL_VERSION
+
+
+@pytest.mark.parametrize("version", [0, PROTOCOL_VERSION + 1])
+def test_unsupported_protocol_closes_4409(monkeypatch, version: int) -> None:
+    private, public = _keypair()
+    _patch_session(monkeypatch, (public, "active"), (1,), (7, uuid4(), False))
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/devices") as ws:
+            challenge = ws.receive_json()
+            hello = _hello(private, str(uuid4()), challenge["server_nonce"])
+            hello["protocol_version"] = version
+            ws.send_json(hello)
+            _expect_close(ws, CLOSE_PROTOCOL)
+
+
+def test_draining_server_returns_goaway_instead_of_hello_ack(monkeypatch) -> None:
+    private, public = _keypair()
+    _patch_session(monkeypatch, (public, "active"), (1,), (7, uuid4(), False, True))
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/devices") as ws:
+            challenge = ws.receive_json()
+            ws.send_json(_hello(private, str(uuid4()), challenge["server_nonce"]))
+            frame = ws.receive_json()
+            assert frame["type"] == "goaway"
+            assert frame["reason"] == "server_draining"
+            assert frame["deployment_generation"] == 7
+            _expect_close(ws, ws_module.CLOSE_GOAWAY)

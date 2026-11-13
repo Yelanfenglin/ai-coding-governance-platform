@@ -37,13 +37,20 @@ async def evaluate_dispatch_gate(
     exp = settings.expected_incarnation if expected is None else expected
     row = (
         await session.execute(
-            text("select dispatch_enabled, incarnation_id from control.cluster_meta where id")
+            text(
+                "select dispatch_enabled, incarnation_id, draining "
+                "from control.cluster_meta where id"
+            )
         )
     ).first()
     if row is None:
         return DispatchGate(False, "missing_cluster_meta", None, None, exp)
     enabled = bool(row[0])
     incarnation = str(row[1])
+    # 老测试 stub 只给两列；len 保护让门禁逻辑与列数解耦。
+    draining = bool(row[2]) if len(row) > 2 else False
+    if draining:
+        return DispatchGate(False, "draining", enabled, incarnation, exp)
     if not enabled:
         return DispatchGate(False, "dispatch_disabled", enabled, incarnation, exp)
     if not exp:

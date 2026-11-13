@@ -49,6 +49,34 @@ class DeviceRegistry:
             await ws.send_json(payload)
         return True
 
+    async def broadcast(self, payload: dict[str, Any]) -> int:
+        """向所有在线设备广播一帧（goaway 用）；返回成功投递数。
+
+        单个连接失败不影响其它连接：drain 必须尽量通知到每一台设备。
+        """
+        delivered = 0
+        for device_id in list(self._connections):
+            try:
+                if await self.send(device_id, payload):
+                    delivered += 1
+            except Exception:  # noqa: BLE001 - 已断开的连接直接跳过
+                pass
+        return delivered
+
+    async def close_all(self, code: int, reason: str) -> int:
+        """带连接锁关闭全部连接；先摘表再关，避免与并发 send 交错。"""
+        entries = list(self._connections.items())
+        self._connections.clear()
+        closed = 0
+        for _device_id, (ws, lock) in entries:
+            async with lock:
+                try:
+                    await ws.close(code=code, reason=reason)
+                    closed += 1
+                except Exception:  # noqa: BLE001 - 连接可能已断开
+                    pass
+        return closed
+
     def is_online(self, device_id: str) -> bool:
         return device_id in self._connections
 

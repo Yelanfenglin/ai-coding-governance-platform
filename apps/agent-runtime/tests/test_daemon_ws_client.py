@@ -13,6 +13,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from app.daemon.config import DaemonConfig
 from app.daemon.journal import Journal
+from app.daemon.protocol import CLIENT_CAPABILITIES, PROTOCOL_VERSION
+from app.daemon.workspace_guard import WorkspaceGuard
 from app.daemon.ws_client import DeviceClient, _b64url, _b64url_decode
 
 
@@ -20,12 +22,16 @@ class FakeSocket:
     def __init__(self, frames: list[dict] | None = None) -> None:
         self.frames = list(frames or [])
         self.sent: list[dict] = []
+        self.closed: tuple[int, str] | None = None
 
     async def recv(self) -> str:
         return json.dumps(self.frames.pop(0))
 
     async def send(self, raw: str) -> None:
         self.sent.append(json.loads(raw))
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        self.closed = (code, reason)
 
     def __aiter__(self) -> FakeSocket:
         return self
@@ -58,6 +64,16 @@ def _client(tmp_path: Path) -> tuple[DeviceClient, FakeSocket]:
         args_factory=lambda offer: argparse.Namespace(question=offer.get("prompt", "")),
     )
     return client, FakeSocket()
+
+
+def _offer(client: DeviceClient, **overrides) -> dict:
+    """构造带 canonical 工作区身份的 offer；A0b 之后缺身份会被 daemon 拒绝执行。"""
+    payload = {
+        "assignment_id": "a-1", "lease_epoch": 1, "prompt": "p",
+        "workspace_identity_hash": client._workspace_guard.identity,
+    }
+    payload.update(overrides)
+    return payload
 
 
 async def test_handshake_signs_fixed_length_payload(tmp_path: Path) -> None:
@@ -102,7 +118,7 @@ async def test_handle_offer_runs_claim_execute_ack_final(tmp_path: Path) -> None
     client._request = fake_request  # type: ignore[method-assign]
     client._runner = runner
 
-    await client._handle_offer(ws, {"assignment_id": "a-1", "lease_epoch": 1, "prompt": "p"})
+    await client._handle_offer(ws, _offer(client))
 
     assert [p["type"] for p in ws.sent] == ["claim", "ack", "assignment.final"]
     assert ws.sent[1]["events"][0]["sequence"] == 1
@@ -127,7 +143,7 @@ async def test_duplicate_offer_does_not_skip_claim_but_records_once(tmp_path: Pa
 
     client._request = fake_request  # type: ignore[method-assign]
     client._runner = runner
-    offer = {"assignment_id": "a-1", "lease_epoch": 1, "prompt": "p"}
+    offer = _offer(client)
 
     await client._handle_offer(ws, offer)
     await client._handle_offer(ws, offer)
@@ -190,7 +206,7 @@ async def test_negative_artifact_upload_failure_forces_failed_final(tmp_path: Pa
     client._request = fake_request  # type: ignore[method-assign]
     client._runner = runner
 
-    await client._handle_offer(ws, {"assignment_id": "a-1", "lease_epoch": 1, "prompt": "p"})
+    await client._handle_offer(ws, _offer(client))
 
     finals = [p for p in ws.sent if p["type"] == "assignment.final"]
     assert len(finals) == 1
@@ -221,7 +237,7 @@ async def test_negative_event_ack_failure_also_forces_failed_final(tmp_path: Pat
     client._request = fake_request  # type: ignore[method-assign]
     client._runner = runner
 
-    await client._handle_offer(ws, {"assignment_id": "a-1", "lease_epoch": 1, "prompt": "p"})
+    await client._handle_offer(ws, _offer(client))
 
     final = next(p for p in ws.sent if p["type"] == "assignment.final")
     assert final["succeeded"] is False
@@ -248,7 +264,7 @@ async def test_cancel_switches_final_to_cancel_ack(tmp_path: Path) -> None:
     client._request = fake_request  # type: ignore[method-assign]
     client._runner = runner
 
-    await client._handle_offer(ws, {"assignment_id": "a-1", "lease_epoch": 1, "prompt": "p"})
+    await client._handle_offer(ws, _offer(client))
 
     types = [p["type"] for p in ws.sent]
     assert "cancel_ack" in types
@@ -261,3 +277,162 @@ async def test_handshake_rejects_non_challenge(tmp_path: Path) -> None:
     ws.frames = [{"type": "hello_ack"}]
     with pytest.raises(RuntimeError):
         await client._handshake(ws)
+
+
+async def test_hello_frame_advertises_protocol_version(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+    ws.frames = [
+        {"type": "challenge", "server_nonce": _b64url(secrets.token_bytes(32)),
+         "expires_in": 10},
+        {"type": "hello_ack", "protocol_version": PROTOCOL_VERSION,
+         "min_supported_protocol_version": 1,
+         "negotiated_protocol_version": PROTOCOL_VERSION},
+    ]
+    await client._handshake(ws)
+    hello = ws.sent[0]
+    assert hello["protocol_version"] == PROTOCOL_VERSION
+    assert set(CLIENT_CAPABILITIES) <= set(hello["capabilities"])
+    assert client.negotiated_protocol_version == PROTOCOL_VERSION
+
+
+async def test_handshake_rejects_incompatible_server(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+    ws.frames = [
+        {"type": "challenge", "server_nonce": _b64url(secrets.token_bytes(32)),
+         "expires_in": 10},
+        {"type": "hello_ack", "protocol_version": 1,
+         "min_supported_protocol_version": 1},
+    ]
+    with pytest.raises(RuntimeError, match="protocol incompatibility"):
+        await client._handshake(ws)
+
+
+async def test_handshake_accepts_legacy_server_without_version(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+    ws.frames = [
+        {"type": "challenge", "server_nonce": _b64url(secrets.token_bytes(32)),
+         "expires_in": 10},
+        {"type": "hello_ack", "heartbeat_interval": 20},
+    ]
+    await client._handshake(ws)
+    assert client.negotiated_protocol_version == 1
+
+
+async def test_goaway_sets_event_and_blocks_new_offers(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+    ws.frames = [{"type": "goaway", "reason": "rolling_deploy",
+                  "reconnect_after_ms": 1500}]
+    await client._receive_loop(ws)
+    assert client._goaway.is_set()
+    assert client._goaway_info["reason"] == "rolling_deploy"
+
+    client._draining = True
+    ws.frames = [{"type": "offer", "assignment_id": "a-1"}]
+    await client._receive_loop(ws)
+    assert client._tasks == set(), "drain 之后不能接新 offer"
+
+
+async def test_drain_waits_for_in_flight_then_closes(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+    client._goaway_info = {"reconnect_after_ms": 2000, "drain_timeout_seconds": 5}
+    client._goaway.set()
+
+    async def work() -> None:
+        await asyncio.sleep(0.02)
+
+    task = asyncio.create_task(work())
+    client._tasks.add(task)
+    task.add_done_callback(client._tasks.discard)
+    receiver = asyncio.create_task(asyncio.sleep(10))
+
+    await client._drain_on_goaway(ws, receiver)
+
+    assert task.done() and not task.cancelled(), "在途任务必须被等完，不能被直接砍掉"
+    assert client._draining is True
+    assert client._reconnect_delay == 2.0
+    assert ws.closed == (4000, "goaway acknowledged")
+    receiver.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await receiver
+
+
+async def test_workspace_identity_mismatch_skips_execution(tmp_path: Path) -> None:
+    """身份不符时绝不碰本地代码，但仍发 failed final 让服务端收敛。"""
+    client, ws = _client(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    client.config = replace(client.config, workspace=workspace)
+    client._workspace_guard = WorkspaceGuard(workspace, client.config.device_id)
+    executed: list[str] = []
+    replies = {
+        "claim": {"type": "claim_ack", "assignment_id": "a-1"},
+        "assignment.final": {"type": "final_ack", "assignment_id": "a-1"},
+    }
+
+    async def fake_request(_ws, payload, _key):
+        ws.sent.append(payload)
+        return replies[payload["type"]]
+
+    async def runner(*_args, **_kwargs):
+        executed.append("run")
+        return 0
+
+    client._request = fake_request  # type: ignore[method-assign]
+    client._runner = runner
+
+    await client._handle_offer(ws, {
+        "assignment_id": "a-1", "lease_epoch": 1, "prompt": "p",
+        "workspace_identity_hash": "bogus",
+    })
+
+    assert executed == []
+    final = next(p for p in ws.sent if p["type"] == "assignment.final")
+    assert final["succeeded"] is False
+    assert final["summary"]["problems"] == ["workspace_identity_mismatch"]
+
+
+async def test_matching_workspace_identity_runs_execution(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    client.config = replace(client.config, workspace=workspace)
+    guard = WorkspaceGuard(workspace, client.config.device_id)
+    client._workspace_guard = guard
+    executed: list[str] = []
+    replies = {
+        "claim": {"type": "claim_ack", "assignment_id": "a-1"},
+        "assignment.final": {"type": "final_ack", "assignment_id": "a-1"},
+    }
+
+    async def fake_request(_ws, payload, _key):
+        ws.sent.append(payload)
+        return replies[payload["type"]]
+
+    async def runner(*_args, **_kwargs):
+        executed.append("run")
+        return 0
+
+    client._request = fake_request  # type: ignore[method-assign]
+    client._runner = runner
+
+    await client._handle_offer(ws, {
+        "assignment_id": "a-1", "lease_epoch": 1, "prompt": "p",
+        "workspace_identity_hash": guard.identity,
+    })
+
+    assert executed == ["run"]
+    final = next(p for p in ws.sent if p["type"] == "assignment.final")
+    assert final["succeeded"] is True
+
+
+async def test_handshake_goaway_raises_with_reconnect_delay(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+    ws.frames = [
+        {"type": "challenge", "server_nonce": _b64url(secrets.token_bytes(32)),
+         "expires_in": 10},
+        {"type": "goaway", "reason": "server_draining",
+         "reconnect_after_ms": 3000},
+    ]
+    with pytest.raises(RuntimeError, match="draining"):
+        await client._handshake(ws)
+    assert client._reconnect_delay == 3.0

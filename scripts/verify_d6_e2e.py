@@ -24,6 +24,7 @@ from pathlib import Path
 
 from app.daemon.config import DaemonConfig
 from app.daemon.journal import Journal
+from app.daemon.workspace_guard import identity_hash
 from app.daemon.ws_client import DeviceClient
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -167,6 +168,8 @@ async def main_async() -> int:
     workspace = journal_dir / "workspace"
     workspace.mkdir(parents=True, exist_ok=True)
     journal_root = journal_dir / "journal"
+    # A0b：绑定真实 canonical 工作区身份，daemon 会用它核对本地 realpath。
+    workspace_identity = identity_hash(workspace.resolve(), device)
 
     try:
         await asyncio.to_thread(psql, CLEANUP)
@@ -215,7 +218,7 @@ insert into control.device_team_grants (team_id, device_id, granted_by)
   values ('{team}','{device}','{user}');
 insert into control.workspace_bindings (
   id, device_id, project_id, workspace_ref, workspace_identity_hash)
-  values ('{binding}','{device}','{project}','d6e-ws','hash-d6e');
+  values ('{binding}','{device}','{project}','d6e-ws','{workspace_identity}');
 """
         r = await asyncio.to_thread(psql, fixture)
         if r.returncode:
@@ -277,10 +280,15 @@ insert into control.workspace_bindings (
             event_sink({"step": "apply"})
             return 0
 
-        client = DeviceClient(
-            config, journal, runner=fake_runner,
-            args_factory=lambda offer: argparse.Namespace(question=offer.get("prompt", "")),
-        )
+        seen_identity: list[str] = []
+
+        def args_factory(offer: dict) -> argparse.Namespace:
+            # A0b：验证服务端确实把 canonical 工作区身份随 offer 下发了。
+            seen_identity.append(str(offer.get("workspace_identity_hash") or ""))
+            return argparse.Namespace(question=offer.get("prompt", ""))
+
+        client = DeviceClient(config, journal, runner=fake_runner,
+                              args_factory=args_factory)
         daemon_task = asyncio.create_task(client.run_session())
         await asyncio.sleep(2)  # 等 hello 完成，确保走在线推送而不是重连补偿
 
@@ -407,6 +415,10 @@ insert into control.workspace_bindings (
              and all(isinstance(r.get("sequence"), int) for r in ticket_rows)),
             ("offer delivered to online device", bool(dispatched.get("delivered"))),
             ("prompt reached daemon verbatim", seen_prompt == [prompt_text]),
+            ("offer carries canonical workspace identity",
+             bool(seen_identity)
+             and all(item == workspace_identity for item in seen_identity)
+             and client._workspace_guard.identity == workspace_identity),
             ("daemon executed offer once", executed.count(prompt_text) == 1),
             ("ticket COMPLETED / assignment FINISHED", state == "COMPLETED|FINISHED"),
             ("daemon journal finished after final_ack", journal1.get("state") == "finished"),

@@ -596,7 +596,7 @@ async def pending_offers(session: AsyncSession, *, device_id: UUID | str) -> lis
                 "       a.ticket_id, a.project_id, a.workspace_binding_id, "
                 "       a.lease_epoch, a.attempt_no, "
                 "       t.prompt_ciphertext, t.prompt_nonce, t.prompt_key_version, "
-                "       t.prompt_hash "
+                "       t.prompt_hash, a.workspace_identity_hash "
                 "from control.dispatch_commands c "
                 "join control.assignments a on a.id = c.assignment_id "
                 "join control.tickets t on t.id = a.ticket_id "
@@ -629,6 +629,11 @@ async def pending_offers(session: AsyncSession, *, device_id: UUID | str) -> lis
                 "attempt_no": int(r[7]),
                 "prompt": prompt,
                 "prompt_hash": r[11],
+                # A0b canonical 工作区身份锁：daemon 必须用它核对本地 realpath。
+                # 老 stub 只有 12 列，len 保护让缺列时下发 None（daemon 会拒绝执行）。
+                "workspace_identity_hash": (
+                    str(r[12]) if len(r) > 12 and r[12] is not None else None
+                ),
             }
         )
     return offers

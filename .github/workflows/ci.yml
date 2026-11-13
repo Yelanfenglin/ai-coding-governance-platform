@@ -103,6 +103,20 @@ jobs:
         env:
           PGPASSWORD: ci
         run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/schema-0004-grant-fixes.sql
+      - name: Apply 0005 artifact request idempotency
+        env:
+          PGPASSWORD: ci
+        run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/schema-0005-artifact-request.sql
+      - name: Apply 0006 cluster draining
+        env:
+          PGPASSWORD: ci
+        run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/schema-0006-draining.sql
+      - name: Assert 0006 draining column
+        env:
+          PGPASSWORD: ci
+        run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/verify_schema_0006.sql
+      - name: Assert protocol version sync (N-1 compatibility)
+        run: python scripts/check_protocol_sync.py
       - name: Assert role-table grants matrix
         env:
           PGPASSWORD: ci

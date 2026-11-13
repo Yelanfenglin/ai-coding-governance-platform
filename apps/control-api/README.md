@@ -369,8 +369,55 @@ query 优先级、401 / 跨团队 404 / 不存在工单 404。
 `verify_d6_e2e.py` 的审计时间线断言已改成按 `source` 统计 + 重试查询，不再硬编码
 timeline 总条数（事件/审计落库有毫秒级竞态，旧写法偶发失败）。
 
-## 下一步：最小前端 3 页
+## A0a 展示层（已完成，`bea1526`）
 
-登录、项目/工单列表、工单详情（事件时间线 + Diff 面板 + 取消按钮）。
-建议**服务端渲染 + 原生 EventSource**，不引入 JS/TS 构建链，符合 Python-only 偏好；
-Diff 面板用 `GET /artifacts?ticket_id=` 的 `available` 字段决定显示内容还是「暂不可查看」。
+登录 / 项目·工单列表 / 工单详情（SSE 时间线 + Diff 面板 + 取消）已由 web 前端实现，
+`e2e/control-flow.spec.ts` 用真实 Chrome → Vite 代理 → control-api → PG 跑通全链路。
+**边界**：浏览器 E2E 未驱动真实设备进程；「派工 → daemon 执行 → Diff 内容」仍由
+`verify_d6_e2e.py` 覆盖。要在浏览器里看到真实 Diff，需再加测试专用 daemon harness。
+
+## A0b 可靠执行
+
+### 协议 N-1 兼容
+
+`app/protocol.py`（control-api）与 `app/daemon/protocol.py`：`PROTOCOL_VERSION=2`、
+`MIN_SUPPORTED=1`。老 daemon 不带 `protocol_version` 仍按 v1 接受；过老/过新/非法值
+一律 4409（在 PoP 验签之后才拒，避免未认证探测）。`BASELINE_CAPABILITIES` 是 v1 依赖的
+最小能力集合，只能新增不能删；`scripts/check_protocol_sync.py` 在 CI 里钉住两端版本一致。
+`hello_ack` 下发 `protocol_version / min_supported / negotiated / capabilities`（新增 `goaway`）。
+
+### goaway + drain（滚动发布）
+
+- **0006** 给 `cluster_meta` 加 `draining`。放在库内而不是进程内存：多副本必须看到
+  同一个「停止派工」事实。
+- `POST /api/v1/admin/drain`（团队 admin + CSRF）→ 落库 → 广播 `goaway`；`DELETE` 解除。
+  状态写入复用 retention 的平台级连接，**不给最小权限角色开 `cluster_meta` UPDATE**
+  （否则应用角色就能改 `dispatch_enabled`/`incarnation_id`，门禁形同虚设）。
+- drain 期间：`dispatch_gate` reason=`draining`、`/health/ready` 返回 `ready:false`（摘流量）、
+  新 WSS 连接收到 `goaway` 而不是 `hello_ack`、lifespan shutdown 兜底广播 goaway 再关连接。
+- daemon 收到 `goaway`：停止接新 offer → 等在途任务收口（`drain_timeout_seconds`）→
+  主动关连接 → 按 `reconnect_after_ms` 退避重连。
+
+### PITR 演练与 incarnation 外部配置
+
+`CONTROL_EXPECTED_INCARNATION` 必须由部署侧**从库外注入**（KMS / 环境变量），绝不存 PG
+或镜像：PITR 会把库内 `incarnation_id` 一起回滚，只有库外值能证明「这是恢复后的新实例」。
+首次部署取 `select incarnation_id from control.cluster_meta where id` 写入外部；恢复后不要
+跟着更新——门禁会自动拒绝，人工确认后再轮换。`scripts/verify_a0b_pitr.py` 8 项覆盖：
+库内回滚 → `ready=false/incarnation_mismatch`、gate 拒绝、claim 4409、HTTP dispatch 409；
+恢复后门禁放行；外部期望值全程未写入 PG。
+
+### canonical realpath 工作区锁
+
+`app/daemon/workspace_guard.py`：`resolve(strict=True)` 固化 canonical 路径，
+`sha256(canonical|device_id)` 作为身份，与 `workspace_bindings.workspace_identity_hash` 比对。
+`pending_offers` 随 offer 下发该值；不匹配时 daemon **绝不碰本地代码**，但仍走
+`claim → final(failed)` 让服务端收敛，不留 OFFERED 僵尸；执行前后再校验一次，防 symlink
+掉包。不做 OS 文件锁——崩溃残留的锁文件会永久阻塞设备，得不偿失。
+
+A0b 验收（agent-runtime venv）：
+
+```bash
+PYTHONPATH=apps/agent-runtime apps/agent-runtime/.venv/Scripts/python.exe scripts/verify_a0b.py
+PYTHONPATH=apps/agent-runtime apps/agent-runtime/.venv/Scripts/python.exe scripts/verify_a0b_pitr.py
+```
