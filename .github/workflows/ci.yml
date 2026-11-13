@@ -115,6 +115,18 @@ jobs:
         env:
           PGPASSWORD: ci
         run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/verify_schema_0006.sql
+      - name: Apply 0007 approvals (was missing from CI earlier)
+        env:
+          PGPASSWORD: ci
+        run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/schema-0007-approvals.sql
+      - name: Apply 0008 automation rules
+        env:
+          PGPASSWORD: ci
+        run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/schema-0008-automation.sql
+      - name: Assert 0008 automation rules + auto_created column + grant
+        env:
+          PGPASSWORD: ci
+        run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/verify_schema_0008.sql
       - name: Assert protocol version sync (N-1 compatibility)
         run: python scripts/check_protocol_sync.py
       - name: Assert role-table grants matrix

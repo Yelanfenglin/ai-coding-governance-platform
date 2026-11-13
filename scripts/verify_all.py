@@ -57,7 +57,8 @@ STATIC_CHECKS: list[tuple[str, list[str], str, dict[str, str], str | None]] = [
      [str(AGENT_PY), "scripts/check_protocol_sync.py"], ".", {}, None),
 ]
 
-SQL_CHECKS = ("verify_rls.sql", "verify_grants_matrix.sql", "verify_schema_0006.sql")
+SQL_CHECKS = ("verify_rls.sql", "verify_grants_matrix.sql", "verify_schema_0006.sql",
+              "verify_schema_0008.sql")
 
 E2E_CHECKS: list[tuple[str, list[str], str]] = [
     ("E2E dispatch/diff", ["scripts/verify_d6_e2e.py"], "agent"),
@@ -69,6 +70,7 @@ E2E_CHECKS: list[tuple[str, list[str], str]] = [
     ("A1a redis quota", ["scripts/verify_a1a_redis.py"], "rag"),
     ("A1a rag acl", ["scripts/verify_a1a_rag_acl.py"], "rag"),
     ("A1a approvals", ["scripts/verify_a1a_approvals.py"], "agent"),
+    ("A1b automation", ["scripts/verify_a1b_automation.py"], "agent"),
 ]
 
 

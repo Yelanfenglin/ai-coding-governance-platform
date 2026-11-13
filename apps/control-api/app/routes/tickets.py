@@ -175,7 +175,8 @@ async def list_tickets(
     rows = (
         await session.execute(
             text(
-                "select id, status, prompt_storage, prompt_hash, idempotency_key, created_at "
+                "select id, status, prompt_storage, prompt_hash, idempotency_key, "
+                "       created_at, auto_created "
                 "from control.tickets where team_id = :t and project_id = :p "
                 "order by created_at desc"
             ),
@@ -187,6 +188,7 @@ async def list_tickets(
             {
                 "id": str(r[0]), "status": r[1], "prompt_storage": r[2],
                 "prompt_hash": r[3], "idempotency_key": r[4], "created_at": _stamp(r[5]),
+                "auto_created": r[6],
             }
             for r in rows
         ]
@@ -207,7 +209,7 @@ async def get_ticket(
             text(
                 "select id, project_id, conversation_id, status, prompt_storage, "
                 "       prompt_expires_at, prompt_purged_at, idempotency_key, request_hash, "
-                "       created_at, updated_at "
+                "       created_at, updated_at, auto_created "
                 "from control.tickets where id = :id and team_id = :t"
             ),
             {"id": str(ticket_id), "t": str(team_id)},
@@ -237,6 +239,7 @@ async def get_ticket(
         "request_hash": row[8],
         "created_at": _stamp(row[9]),
         "updated_at": _stamp(row[10]),
+        "auto_created": row[11],
         "events": [
             {
                 "ticket_sequence": int(e[0]), "type": e[1],

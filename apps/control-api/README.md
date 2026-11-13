@@ -457,3 +457,25 @@ python scripts/verify_all.py --only control-api   # 按标签筛选
 - `POST /api/v1/teams/{team}/approvals/{id}/decide`：管理员裁决（approved/rejected，重复裁决 409）。
 - 迁移 `0007_approvals`；审批表不做 FORCE RLS，API 层强制 `team_id` 过滤，跨团队 404。
 
+## A1b 自动化规则（Automation）
+
+触发器是归一化事件入口，`Issue/PR/CI`（后续由 Git webhook 喂入）与 `manual` 共用同一接口；
+`manual` 允许显式 `rule_id` 直接跑，便于无外部依赖自测与演示。
+
+- `POST/GET/PUT/DELETE /api/v1/teams/{team}/automation/rules`：规则 CRUD（admin 写、member 读）。
+  - `trigger_source` 限定合法源；`action.project_slug` 必填（建单目标项目）。
+  - `match` 支持 `repo`/`author` 精确、`labels_include` 全包含、`title_contains` 子串；空匹配则恒命中。
+- `POST /api/v1/teams/{team}/automation/triggers`：归一化事件触发器（member）。
+  - 按源 + 条件筛选启用规则，对能解析到项目的规则建**待确认工单**；`rule_id` 显式指定时强制只跑该规则（忽略 source/match）。
+  - 「待确认」复用 A1a 审批门禁：自动化工单默认 `requires_approval=true`，写入 pending 审批；
+    `dispatch` 入口的 `_ensure_no_pending_approval` 因此阻断派工，直到管理员裁决。
+  - 幂等：`auto:{team}:{source}:{external_id}` 作 idempotency_key，webhook 重投不重复建单。
+- `tickets.auto_created` 标志：列表/详情接口透出，便于管理台筛选「自动化生成的待确认工单」。
+- 迁移 `0008_automation`；`automation_rules` 不做 FORCE RLS（与 projects/conversations/approvals 一致），API 层强制 `team_id`。
+- 单测 11 条覆盖匹配引擎/模板/路由契约；真实容器 E2E `scripts/verify_a1b_automation.py` 14/14
+  覆盖 CRUD + 触发器建单 + 审批门禁阻断/放行 + 幂等 + 不匹配 + 跨团队 404 + 清理。
+
+**A1b 待办（非阻塞）**：知识空间细分（team 以下按 project/space）、审批策略引擎
+（目前「任何 pending 审批都阻断派工」，还不是「按动作/风险决定是否需要审批」）。
+Git webhook（Gitea/GitHub 验签、delivery 去重、PR 链接→建单）与管理台前端按既定顺序排后。
+

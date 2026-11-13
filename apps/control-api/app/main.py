@@ -13,6 +13,8 @@ from .routes.approvals import decide_router as approvals_decide_router
 from .routes.approvals import ticket_router as approvals_ticket_router
 from .routes.artifacts import router as artifacts_router
 from .routes.auth import router as auth_router
+from .routes.automation import rule_router as automation_rule_router
+from .routes.automation import trigger_router as automation_trigger_router
 from .routes.conversations import router as conversations_router
 from .routes.devices import pair_router as devices_pair_router
 from .routes.devices import router as devices_router
@@ -54,6 +56,8 @@ app.include_router(tickets_list_router)
 app.include_router(tickets_item_router)
 app.include_router(approvals_ticket_router)
 app.include_router(approvals_decide_router)
+app.include_router(automation_rule_router)
+app.include_router(automation_trigger_router)
 app.include_router(events_router)
 app.include_router(ws_router)
 
