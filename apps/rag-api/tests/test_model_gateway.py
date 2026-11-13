@@ -152,3 +152,15 @@ def test_runtime_quota_outage_falls_back_to_memory() -> None:
     assert first.answer == "ok" and second.answer == "ok"
     assert provider.calls == 2, "Redis 故障不能拖死主链路"
     assert [call.outcome for call in records] == ["ok", "ok"]
+def test_zero_limit_means_unlimited_not_zero_quota() -> None:
+    """0 = 关闭配额（不限制），不是"零配额全拒"；语义用测试锁住。"""
+    provider = _Provider()
+    quota = InMemoryQuota()
+    gateway = ModelGateway(provider, quota=quota, token_limit=0)
+
+    result = asyncio.run(gateway.generate("question", _contexts()))
+
+    assert result.answer == "ok" and provider.calls == 1
+    assert asyncio.run(quota.usage("global")) == 0, "limit=0 时不应扣配额"
+    records_again = asyncio.run(gateway.generate("question", _contexts()))
+    assert records_again.answer == "ok" and provider.calls == 2
