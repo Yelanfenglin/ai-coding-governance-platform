@@ -81,6 +81,11 @@ def wipe_team(args, team_ident: str) -> None:
         f"delete from control.approvals where ticket_id in "
         f"(select id from control.tickets where team_id in {team_id_sub})",
         f"delete from control.ticket_events where team_id in {team_id_sub}",
+        f"delete from control.artifacts where ticket_id in "
+        f"(select id from control.tickets where team_id in {team_id_sub})",
+        f"delete from control.dispatch_commands where team_id in {team_id_sub}",
+        f"delete from control.workspace_bindings where project_id in "
+        f"(select id from control.projects where team_id in {team_id_sub})",
         f"delete from control.assignments where team_id in {team_id_sub}",
         f"delete from control.tickets where team_id in {team_id_sub}",
         f"delete from control.conversations where team_id in {team_id_sub}",
@@ -92,6 +97,20 @@ def wipe_team(args, team_ident: str) -> None:
     ]
     for sql in statements:
         psql(args, sql)  # 忽略返回码，逐条推进
+
+
+def wipe_all(args) -> None:
+    """按 a1b- 前缀 sweep 所有历史残留团队，避免跨运行污染。"""
+
+    import re as _re
+
+    out = psql(
+        args,
+        "select coalesce(string_agg(slug, ', '), '') from control.teams "
+        "where slug like 'a1b-%'",
+    ).stdout or ""
+    for slug in _re.findall(r"a1b-[a-z0-9-]+", out):
+        wipe_team(args, slug)
 
 
 def wipe_org_user(args, org_ident: str, email: str) -> None:
@@ -124,6 +143,7 @@ async def main_async() -> int:
 
     try:
         wipe_team(args, TEAM_SLUG)
+        wipe_all(args)
         wipe_org_user(args, ORG_SLUG, EMAIL)
 
         incarnation = psql(
@@ -275,6 +295,7 @@ insert into control.projects (id, team_id, owner_id, slug, name)
 
     finally:
         wipe_team(args, team)
+        wipe_all(args)
         wipe_org_user(args, ORG_SLUG, EMAIL)
 
     passed = sum(1 for _, ok in results if ok)

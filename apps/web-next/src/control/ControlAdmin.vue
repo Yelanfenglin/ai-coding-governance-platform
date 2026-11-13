@@ -3,6 +3,7 @@ import { onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import {
   decideApproval,
+  getTeamUsage,
   listDevices,
   listTeamApprovals,
   listTeamAudit,
@@ -10,6 +11,7 @@ import {
   type AuditEvent,
   type DeviceItem,
   type TeamApproval,
+  type TeamUsage,
 } from "./api";
 
 const router = useRouter();
@@ -18,6 +20,7 @@ const teamName = ref("");
 const devices = ref<DeviceItem[]>([]);
 const approvals = ref<TeamApproval[]>([]);
 const events = ref<AuditEvent[]>([]);
+const usage = ref<TeamUsage | null>(null);
 const error = ref("");
 const busy = ref(false);
 
@@ -31,6 +34,7 @@ async function load(): Promise<void> {
   devices.value = deviceResult.devices;
   approvals.value = approvalResult.approvals;
   events.value = auditResult.events;
+  usage.value = await getTeamUsage(teamId.value);
 }
 
 async function decide(item: TeamApproval, decision: "approved" | "rejected"): Promise<void> {
@@ -95,6 +99,18 @@ onMounted(async () => {
           </li>
           <li v-if="!approvals.length" class="empty">暂无审批</li>
         </ul>
+      </div>
+      <div class="card">
+        <h2>用量</h2>
+        <dl v-if="usage" class="usage">
+          <div><dt>工单</dt><dd>{{ usage.tickets }}</dd></div>
+          <div><dt>排队</dt><dd>{{ usage.queued }}</dd></div>
+          <div><dt>进行中</dt><dd>{{ usage.running }}</dd></div>
+          <div><dt>待审批</dt><dd>{{ usage.pending_approvals }}</dd></div>
+          <div><dt>设备</dt><dd>{{ usage.devices }}</dd></div>
+          <div><dt>工件</dt><dd>{{ usage.artifacts }}</dd></div>
+        </dl>
+        <p v-else class="empty">加载中…</p>
       </div>
     </section>
 
@@ -214,5 +230,25 @@ time {
 }
 .error {
   color: #b42318;
+}
+.usage {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin: 0;
+}
+.usage div {
+  background: #f9fafb;
+  border-radius: 8px;
+  padding: 8px;
+}
+.usage dt {
+  color: #888;
+  font-size: 12px;
+}
+.usage dd {
+  margin: 4px 0 0;
+  font-size: 20px;
+  font-weight: 600;
 }
 </style>

@@ -288,3 +288,16 @@ export function decideApproval(
 export function listTeamAudit(teamId: string): Promise<{ events: AuditEvent[] }> {
   return request(`/api/v1/teams/${teamId}/audit?limit=100`);
 }
+export interface TeamUsage {
+  tickets: number;
+  queued: number;
+  active_tickets: number;
+  running: number;
+  pending_approvals: number;
+  devices: number;
+  artifacts: number;
+}
+
+export function getTeamUsage(teamId: string): Promise<TeamUsage> {
+  return request(`/api/v1/teams/${teamId}/usage`);
+}

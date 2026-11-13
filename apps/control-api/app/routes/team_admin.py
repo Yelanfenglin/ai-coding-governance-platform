@@ -108,3 +108,38 @@ async def list_team_audit(
             for r in rows
         ]
     }
+
+@router.get("/usage")
+async def team_usage(
+    team_id: UUID,
+    auth: AuthContext = Depends(require_team_role("member")),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    await set_tenant_context(session, team_id, auth.user_id)
+    row = (
+        await session.execute(
+            text(
+                "select "
+                " (select count(*) from control.tickets where team_id = :t) as tickets, "
+                " (select count(*) from control.tickets "
+                "  where team_id = :t and status = 'QUEUED') as queued, "
+                " (select count(*) from control.tickets "
+                "  where team_id = :t and status in ('DISPATCHING', 'CANCELLING')) as active_tickets, "
+                " (select count(*) from control.assignments "
+                "  where team_id = :t and state in ('CLAIMED', 'RUNNING')) as running, "
+                " (select count(*) from control.approvals "
+                "  where team_id = :t and status = 'pending') as pending_approvals, "
+                " (select count(*) from control.devices d "
+                "  join control.device_team_grants g on g.device_id = d.id "
+                "  where g.team_id = :t and g.status = 'active') as devices, "
+                " (select count(*) from control.artifacts "
+                "  where team_id = :t and state = 'active') as artifacts"
+            ),
+            {"t": str(team_id)},
+        )
+    ).first()
+    return {
+        "tickets": int(row[0]), "queued": int(row[1]), "active_tickets": int(row[2]),
+        "running": int(row[3]), "pending_approvals": int(row[4]),
+        "devices": int(row[5]), "artifacts": int(row[6]),
+    }
