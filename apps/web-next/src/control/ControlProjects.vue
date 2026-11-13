@@ -103,7 +103,7 @@ onMounted(async () => {
   <main class="control-projects">
     <header>
       <h1>项目与工单</h1>
-      <p v-if="activeTeam" class="hint">当前团队：{{ activeTeam.name }}（{{ activeTeam.role }}）</p>
+      <p v-if="activeTeam" class="hint">当前团队：{{ activeTeam.name }}（{{ activeTeam.role }}） · <router-link to="/control/admin">管理台</router-link></p>
     </header>
 
     <p v-if="error" class="error">{{ error }}</p>

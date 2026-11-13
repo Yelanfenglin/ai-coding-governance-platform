@@ -17,6 +17,11 @@ export const routes: RouteRecordRaw[] = [
     component: () => import("../control/ControlProjects.vue"),
   },
   {
+    path: "/control/admin",
+    name: "control-admin",
+    component: () => import("../control/ControlAdmin.vue"),
+  },
+  {
     path: "/control/tickets/:teamId/:ticketId",
     name: "control-ticket",
     component: () => import("../control/ControlTicket.vue"),

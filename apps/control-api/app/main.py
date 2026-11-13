@@ -23,6 +23,7 @@ from .routes.events import router as events_router
 from .routes.git_webhooks import team_router as git_integrations_router
 from .routes.git_webhooks import webhook_router as git_webhook_router
 from .routes.projects import router as projects_router
+from .routes.team_admin import router as team_admin_router
 from .routes.teams import router as teams_router
 from .routes.tickets import item_router as tickets_item_router
 from .routes.tickets import list_router as tickets_list_router
@@ -49,6 +50,7 @@ app.include_router(auth_router)
 app.include_router(admin_router)
 app.include_router(artifacts_router)
 app.include_router(teams_router)
+app.include_router(team_admin_router)
 app.include_router(projects_router)
 app.include_router(conversations_router)
 app.include_router(devices_router)

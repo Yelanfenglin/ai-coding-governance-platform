@@ -233,3 +233,58 @@ export function ticketEventsUrl(teamId: string, ticketId: string, lastEventId?: 
   const query = lastEventId && lastEventId > 0 ? `?last_event_id=${lastEventId}` : "";
   return `${controlBase}/api/v1/teams/${teamId}/tickets/${ticketId}/events${query}`;
 }
+
+export interface DeviceItem {
+  id: string;
+  machine_label: string;
+  status: string;
+  last_seen_at: string | null;
+  granted_at: string | null;
+}
+
+export interface TeamApproval {
+  id: string;
+  ticket_id: string;
+  action: string;
+  reason: string | null;
+  status: string;
+  requested_by: string;
+  decided_at: string | null;
+  created_at: string;
+}
+
+export interface AuditEvent {
+  action: string;
+  resource_type: string;
+  resource_id: string;
+  result: string;
+  metadata: unknown;
+  created_at: string;
+}
+
+export function listDevices(teamId: string): Promise<{ devices: DeviceItem[] }> {
+  return request(`/api/v1/teams/${teamId}/devices`);
+}
+
+export function listTeamApprovals(
+  teamId: string,
+  status?: string,
+): Promise<{ approvals: TeamApproval[] }> {
+  const query = status ? `?status=${status}` : "";
+  return request(`/api/v1/teams/${teamId}/approvals${query}`);
+}
+
+export function decideApproval(
+  teamId: string,
+  approvalId: string,
+  decision: "approved" | "rejected",
+): Promise<{ id: string; status: string }> {
+  return request(`/api/v1/teams/${teamId}/approvals/${approvalId}/decide`, {
+    method: "POST",
+    body: JSON.stringify({ decision }),
+  });
+}
+
+export function listTeamAudit(teamId: string): Promise<{ events: AuditEvent[] }> {
+  return request(`/api/v1/teams/${teamId}/audit?limit=100`);
+}
