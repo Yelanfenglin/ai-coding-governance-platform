@@ -45,7 +45,7 @@ class Settings(BaseSettings):
     hf_max_retries: int = 3
 
     reranker_enabled: bool = False
-    reranker_model: str = "gte-rerank-v2"
+    reranker_model: str = "qwen3.7-text-rerank"
     llm_enabled: bool = False
     llm_provider: Literal["dashscope", "deepseek"] = "dashscope"
     llm_model: str = "qwen-plus"

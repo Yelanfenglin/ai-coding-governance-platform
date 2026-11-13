@@ -15,7 +15,7 @@ import httpx
 DASHSCOPE_RERANK_BASE_URL = (
     "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
 )
-DEFAULT_RERANKER_MODEL = "gte-rerank-v2"
+DEFAULT_RERANKER_MODEL = "qwen3.7-text-rerank"
 
 type RerankerFailureMode = Literal["error", "degrade"]
 type Sleep = Callable[[float], Awaitable[None]]
