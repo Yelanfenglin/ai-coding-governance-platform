@@ -34,6 +34,29 @@ services:
       timeout: 5s
       retries: 20
 
+  redis:
+    # A1a 配额窗口共享（多副本）；只存计数，不持久化，重启丢失可接受。
+    image: redis:7-alpine
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 64mb
+      - --maxmemory-policy
+      - allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    ports:
+      # 仅本机开发/验收用；生产多副本由 compose 内网访问。
+      - "127.0.0.1:6379:6379"
+
   rag-api:
     build: ./apps/rag-api
     restart: unless-stopped
@@ -50,6 +73,11 @@ services:
       RAG_DASHSCOPE_BASE_URL: ${RAG_DASHSCOPE_BASE_URL:-https://dashscope.aliyuncs.com}
       # 统一由根 .env 提供，服务端、健康检查、调用方三处用同一把 key。
       RAG_API_KEY: ${RAG_API_KEY:-}
+      # A1a 模型网关配额：redis 默认开启（多副本共享）；连不上时网关自动回退 memory。
+      RAG_LLM_TOKEN_QUOTA: ${RAG_LLM_TOKEN_QUOTA:-0}
+      RAG_LLM_QUOTA_BACKEND: ${RAG_LLM_QUOTA_BACKEND:-redis}
+      RAG_LLM_QUOTA_WINDOW_SECONDS: ${RAG_LLM_QUOTA_WINDOW_SECONDS:-3600}
+      RAG_REDIS_URL: ${RAG_REDIS_URL:-redis://redis:6379/0}
     command:
       - sh
       - -c

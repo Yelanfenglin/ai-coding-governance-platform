@@ -184,9 +184,9 @@ class ModelGateway:
         prompt_tokens = estimate_tokens(question) + estimate_tokens(_context_text(contexts))
         reserved = False
         if self._limit > 0:
-            reserved = await self._quota.consume(self._scope, prompt_tokens, limit=self._limit)
+            reserved = await self._consume(prompt_tokens, limit=self._limit)
             if not reserved:
-                used = await self._quota.usage(self._scope)
+                used = await self._usage()
                 raise QuotaExceeded(self._scope, used, prompt_tokens, self._limit)
 
         started = time.monotonic()
@@ -195,7 +195,7 @@ class ModelGateway:
         except Exception as exc:
             # provider 失败不烧配额：配额是防滥用，不该被故障放大成长期不可用。
             if reserved:
-                await self._quota.release(self._scope, prompt_tokens)
+                await self._release(prompt_tokens)
             self._record(ModelCall(
                 scope=self._scope, model_id=self.model_id, outcome="error",
                 latency_ms=(time.monotonic() - started) * 1000.0,
@@ -207,7 +207,7 @@ class ModelGateway:
         completion_tokens = estimate_tokens(result.answer or "")
         if self._limit > 0 and completion_tokens:
             # 输出的增量在成功后补扣；超出部分不阻断本次已完成的调用。
-            await self._quota.consume(self._scope, completion_tokens, limit=2**62)
+            await self._consume(completion_tokens, limit=2**62)
         self._record(ModelCall(
             scope=self._scope, model_id=result.model_id or self.model_id,
             outcome="degraded" if result.retrieval_only else "ok",
@@ -215,6 +215,31 @@ class ModelGateway:
             prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
         ))
         return result
+
+    async def _consume(self, tokens: int, *, limit: int) -> bool:
+        try:
+            return await self._quota.consume(self._scope, tokens, limit=limit)
+        except QuotaBackendUnavailable as exc:
+            self._degrade_quota(exc)
+            return await self._quota.consume(self._scope, tokens, limit=limit)
+
+    async def _release(self, tokens: int) -> None:
+        try:
+            await self._quota.release(self._scope, tokens)
+        except QuotaBackendUnavailable as exc:
+            self._degrade_quota(exc)
+
+    async def _usage(self) -> int:
+        try:
+            return await self._quota.usage(self._scope)
+        except QuotaBackendUnavailable as exc:
+            self._degrade_quota(exc)
+            return await self._quota.usage(self._scope)
+
+    def _degrade_quota(self, exc: QuotaBackendUnavailable) -> None:
+        """Redis 运行期故障：切回进程内计数，治理层不能拖死主链路。"""
+        logger.warning("quota backend degraded (%s); falling back to memory", exc)
+        self._quota = InMemoryQuota()
 
     def _record(self, call: ModelCall) -> None:
         if self._recorder is not None:

@@ -129,3 +129,26 @@ def test_estimate_tokens_is_bounded() -> None:
     assert estimate_tokens("") == 0
     assert estimate_tokens("a") >= 1
     assert estimate_tokens("a" * 400) == 100
+
+class _BrokenQuota:
+    async def consume(self, key: str, tokens: int, *, limit: int) -> bool:
+        raise QuotaBackendUnavailable("redis down")
+
+    async def release(self, key: str, tokens: int) -> None:
+        raise QuotaBackendUnavailable("redis down")
+
+    async def usage(self, key: str) -> int:
+        raise QuotaBackendUnavailable("redis down")
+
+
+def test_runtime_quota_outage_falls_back_to_memory() -> None:
+    provider = _Provider()
+    records: list[ModelCall] = []
+    gateway = _gateway(provider, quota=_BrokenQuota(), records=records)
+
+    first = asyncio.run(gateway.generate("question", _contexts()))
+    second = asyncio.run(gateway.generate("question", _contexts()))
+
+    assert first.answer == "ok" and second.answer == "ok"
+    assert provider.calls == 2, "Redis 故障不能拖死主链路"
+    assert [call.outcome for call in records] == ["ok", "ok"]

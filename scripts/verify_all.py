@@ -59,12 +59,14 @@ STATIC_CHECKS: list[tuple[str, list[str], str, dict[str, str], str | None]] = [
 
 SQL_CHECKS = ("verify_rls.sql", "verify_grants_matrix.sql", "verify_schema_0006.sql")
 
-E2E_CHECKS: list[tuple[str, list[str]]] = [
-    ("E2E dispatch/diff", ["scripts/verify_d6_e2e.py"]),
-    ("SSE stream", ["scripts/verify_sse.py"]),
-    ("artifact negatives", ["scripts/verify_d6_artifact_negatives.py"]),
-    ("A0b protocol+drain", ["scripts/verify_a0b.py"]),
-    ("A0b PITR drill", ["scripts/verify_a0b_pitr.py"]),
+E2E_CHECKS: list[tuple[str, list[str], str]] = [
+    ("E2E dispatch/diff", ["scripts/verify_d6_e2e.py"], "agent"),
+    ("SSE stream", ["scripts/verify_sse.py"], "agent"),
+    ("artifact negatives", ["scripts/verify_d6_artifact_negatives.py"], "agent"),
+    ("A0b protocol+drain", ["scripts/verify_a0b.py"], "agent"),
+    ("A0b PITR drill", ["scripts/verify_a0b_pitr.py"], "agent"),
+    # Redis 客户端只装在 rag-api venv；用对应解释器并加 rag-api 的 PYTHONPATH。
+    ("A1a redis quota", ["scripts/verify_a1a_redis.py"], "rag"),
 ]
 
 
@@ -144,12 +146,14 @@ def main() -> int:
         results.append(("compose config", ok, detail))
 
     if args.with_e2e:
-        for label, script in E2E_CHECKS:
+        for label, script, venv in E2E_CHECKS:
             if args.only and not any(token in label for token in args.only):
                 continue
+            interpreter = RAG_PY if venv == "rag" else AGENT_PY
+            pythonpath = "apps/rag-api" if venv == "rag" else "apps/agent-runtime"
             ok, detail = _run(
-                label, [str(AGENT_PY), *script], ".",
-                {"PYTHONPATH": "apps/agent-runtime"}, None, args.timeout,
+                label, [str(interpreter), *script], ".",
+                {"PYTHONPATH": pythonpath}, None, args.timeout,
             )
             results.append((label, ok, detail))
 
