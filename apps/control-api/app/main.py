@@ -9,6 +9,8 @@ from .db import SessionLocal, app_role_state, engine, set_app_role
 from .dispatch_gate import evaluate_dispatch_gate
 from .registry import registry
 from .routes.admin import router as admin_router
+from .routes.approvals import decide_router as approvals_decide_router
+from .routes.approvals import ticket_router as approvals_ticket_router
 from .routes.artifacts import router as artifacts_router
 from .routes.auth import router as auth_router
 from .routes.conversations import router as conversations_router
@@ -50,6 +52,8 @@ app.include_router(devices_pair_router)
 app.include_router(dispatch_router)
 app.include_router(tickets_list_router)
 app.include_router(tickets_item_router)
+app.include_router(approvals_ticket_router)
+app.include_router(approvals_decide_router)
 app.include_router(events_router)
 app.include_router(ws_router)
 

@@ -450,3 +450,10 @@ python scripts/verify_all.py --only control-api   # 按标签筛选
 ```
 
 `verify_all.py` 统一超时、失败打印命令与输出尾部、最后给 PASS/FAIL 汇总并非零退出。
+
+## A1a 审批（Approvals）
+
+- `POST/GET /api/v1/teams/{team}/tickets/{ticket}/approvals`：成员发起/查看审批请求。
+- `POST /api/v1/teams/{team}/approvals/{id}/decide`：管理员裁决（approved/rejected，重复裁决 409）。
+- 迁移 `0007_approvals`；审批表不做 FORCE RLS，API 层强制 `team_id` 过滤，跨团队 404。
+

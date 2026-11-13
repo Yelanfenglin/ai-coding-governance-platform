@@ -68,6 +68,7 @@ E2E_CHECKS: list[tuple[str, list[str], str]] = [
     # Redis 客户端只装在 rag-api venv；用对应解释器并加 rag-api 的 PYTHONPATH。
     ("A1a redis quota", ["scripts/verify_a1a_redis.py"], "rag"),
     ("A1a rag acl", ["scripts/verify_a1a_rag_acl.py"], "rag"),
+    ("A1a approvals", ["scripts/verify_a1a_approvals.py"], "agent"),
 ]
 
 
