@@ -123,6 +123,7 @@ def main() -> int:
         checks.append(("login", code == 200))
         code, me = client.call("GET", "/api/v1/auth/me")
         team = me["teams"][0]["id"]
+        user_id = me["user"]["id"]
         checks.append(("team", code == 200 and bool(team)))
 
         code, project = client.call(
@@ -147,6 +148,29 @@ def main() -> int:
              "external_repo_id": REPO, "webhook_secret": SECRET},
         )
         checks.append(("integration", code == 201 and bool(integration.get("id"))))
+
+        # 跨团队抢注同一仓库必须 409（否则会把 secret/team 改绑）
+        other_team = str(uuid.uuid4())
+        _psql(
+            "insert into control.teams (id, org_id, slug, name) "
+            f"select '{other_team}', org_id, '{SLUG}-b', '{SLUG}-b' "
+            f"from control.teams where id = '{team}'"
+        )
+        _psql(
+            "insert into control.team_memberships (team_id, user_id, role) "
+            f"values ('{other_team}', '{user_id}', 'admin')"
+        )
+        code, other_project = client.call(
+            "POST", f"/api/v1/teams/{other_team}/projects",
+            {"slug": f"{SLUG}-b", "name": f"{SLUG}-b"},
+        )
+        checks.append(("other team project", code in (200, 201)))
+        code, _ = client.call(
+            "POST", f"/api/v1/teams/{other_team}/git-integrations",
+            {"provider": "gitea", "project_id": other_project["id"],
+             "external_repo_id": REPO, "webhook_secret": SECRET},
+        )
+        checks.append(("cross-team repo rebind -> 409", code == 409))
 
         payload = {
             "repository": {"full_name": REPO},

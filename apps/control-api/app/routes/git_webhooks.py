@@ -68,6 +68,21 @@ async def create_integration(
     ).first()
     if project is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="project not found")
+    existing = (
+        await session.execute(
+            text(
+                "select team_id from control.git_integrations "
+                "where provider = :provider and external_repo_id = :repo"
+            ),
+            {"provider": body.provider, "repo": body.external_repo_id},
+        )
+    ).first()
+    if existing is not None and str(existing[0]) != str(team_id):
+        # 跨团队抢注同一个仓库会改绑 secret；直接拒绝，不做静默覆盖。
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="repository is already registered by another team",
+        )
     try:
         ciphertext, nonce, version = encrypt_prompt(body.webhook_secret)
     except PromptCipherError as exc:

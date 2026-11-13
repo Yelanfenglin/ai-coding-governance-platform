@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     # 容器内必须绑 0.0.0.0 端口映射才可达；本机开发默认 127.0.0.1
     host: str = "127.0.0.1"
     port: int = 8090
+    # 本地开发允许占位密钥/口令；生产必须显式关闭并注入真实 secret。
+    allow_insecure_defaults: bool = False
     # Prompt 加密密钥：base64url(32B)，生产由密钥管理注入，不进仓库/镜像
     prompt_key: str | None = None
     prompt_key_version: int = 1

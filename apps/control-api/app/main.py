@@ -28,11 +28,18 @@ from .routes.teams import router as teams_router
 from .routes.tickets import item_router as tickets_item_router
 from .routes.tickets import list_router as tickets_list_router
 from .settings import settings
+from .startup_checks import assert_secure_configuration
 from .ws import router as ws_router
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    # 占位密钥/口令默认 fail-closed；本地 compose 显式允许，生产必须注入真实 secret。
+    assert_secure_configuration(
+        prompt_key=settings.prompt_key,
+        app_database_url=settings.app_database_url,
+        allow_insecure=settings.allow_insecure_defaults,
+    )
     yield
     # 优雅停机兜底：先通知在线设备（让 daemon 等在途任务完成），再关连接。
     # 不改 DB draining——普通重启不应把集群永久留在 drain 状态。
