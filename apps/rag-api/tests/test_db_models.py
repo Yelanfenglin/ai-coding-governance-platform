@@ -33,6 +33,7 @@ def test_document_columns_enums_and_constraints() -> None:
 
     assert set(table.c) >= {
         table.c.id,
+        table.c.team_id,
         table.c.product,
         table.c.product_family,
         table.c.version,
@@ -54,7 +55,7 @@ def test_document_columns_enums_and_constraints() -> None:
         table.c.heartbeat_at,
     }
     assert table.c.status.type.enums == [status.value for status in DocumentStatus]
-    assert ("product", "version", "file_sha256") in _unique_columns(table)
+    assert ("team_id", "product", "version", "file_sha256") in _unique_columns(table)
     assert "progress BETWEEN 0 AND 100" in _check_sql(table)
 
 
@@ -62,14 +63,14 @@ def test_document_indexes_include_partial_current_guard() -> None:
     indexes = {index.name: index for index in Document.__table__.indexes}
 
     expected_indexes = {
-        "ix_documents_product_version",
+        "ix_documents_team_product_version",
         "ix_documents_file_sha256",
         "ix_documents_status",
     }
     assert expected_indexes <= set(indexes)
-    current_index = indexes["uq_documents_current_product"]
+    current_index = indexes["uq_documents_team_current_product"]
     assert current_index.unique is True
-    assert tuple(column.name for column in current_index.columns) == ("product",)
+    assert tuple(column.name for column in current_index.columns) == ("team_id", "product")
     assert str(current_index.dialect_options["postgresql"]["where"]) == "current IS TRUE"
 
 

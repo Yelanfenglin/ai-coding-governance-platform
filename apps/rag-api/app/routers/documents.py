@@ -123,6 +123,7 @@ async def create_document(
     storage: Annotated[object, Depends(get_storage_manager)],
     language: Annotated[Language, Form()] = "zh-CN",
     title: Annotated[str | None, Form(max_length=512)] = None,
+    team_id: Annotated[str, Form(min_length=1, max_length=128)] = "legacy",
 ) -> JobAccepted:
     # Reject malformed scope before consuming and persisting a potentially large
     # request body.  StorageManager owns size/magic/path containment checks.
@@ -167,6 +168,7 @@ async def create_document(
             language=language,
             title=title,
             staging_id=staging_id,
+            team_id=team_id,
         )
         return await service.submit(command)
     except (

@@ -79,6 +79,7 @@ class GenerationUnavailableError(RagUnavailableError):
 class SearchScope:
     product: str | None
     version: str | None
+    team_id: str = "legacy"
 
 
 @dataclass(frozen=True, slots=True)

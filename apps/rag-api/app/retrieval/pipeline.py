@@ -148,7 +148,11 @@ class RetrievalPipeline:
         with observe("rag.resolve_documents"):
             async with self._repo_scope() as repo:
                 documents = await repo.resolve_search_documents(
-                    SearchScope(product=request.product, version=request.version)
+                    SearchScope(
+                        product=request.product,
+                        version=request.version,
+                        team_id=request.team_id,
+                    )
                 )
 
         if not documents:

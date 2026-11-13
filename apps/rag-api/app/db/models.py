@@ -67,17 +67,19 @@ class Document(Base):
     __tablename__ = "documents"
     __table_args__ = (
         UniqueConstraint(
+            "team_id",
             "product",
             "version",
             "file_sha256",
-            name="uq_documents_product_version_file_sha256",
+            name="uq_documents_team_product_version_sha256",
         ),
         CheckConstraint("progress BETWEEN 0 AND 100", name="ck_documents_progress_range"),
-        Index("ix_documents_product_version", "product", "version"),
+        Index("ix_documents_team_product_version", "team_id", "product", "version"),
         Index("ix_documents_file_sha256", "file_sha256"),
         Index("ix_documents_status", "status"),
         Index(
-            "uq_documents_current_product",
+            "uq_documents_team_current_product",
+            "team_id",
             "product",
             unique=True,
             postgresql_where=sql_text("current IS TRUE"),
@@ -85,6 +87,9 @@ class Document(Base):
     )
 
     id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True, default=uuid4)
+    team_id: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="legacy", server_default="legacy"
+    )
     product: Mapped[str] = mapped_column(String(128), nullable=False)
     product_family: Mapped[str | None] = mapped_column(String(128))
     version: Mapped[str] = mapped_column(String(64), nullable=False)

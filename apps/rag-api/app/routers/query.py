@@ -40,6 +40,7 @@ def _raise_http(exc: Exception) -> NoReturn:
 
 def search_params(
     question: Annotated[str, Query(min_length=1, max_length=4_000)],
+    team_id: Annotated[str, Query(min_length=1, max_length=128)] = "legacy",
     product: Annotated[str | None, Query()] = None,
     version: Annotated[str | None, Query()] = None,
     kind: Annotated[str | None, Query()] = None,
@@ -52,6 +53,7 @@ def search_params(
     try:
         return SearchParams(
             question=question,
+            team_id=team_id,
             product=product,
             version=version,
             kind=kind,

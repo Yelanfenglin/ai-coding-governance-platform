@@ -61,6 +61,7 @@ class DocumentSubmitCommand:
     language: Language = "zh-CN"
     title: str | None = None
     staging_id: UUID | None = None
+    team_id: str = "legacy"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "path", Path(self.path))
@@ -105,6 +106,7 @@ class DocumentCreateData:
     file_sha256: str
     size_bytes: int
     source_path: Path
+    team_id: str = "legacy"
     product_family: str | None = None
     source_url: str | None = None
     stored_by: str | None = None
@@ -208,6 +210,7 @@ class DocumentService:
                             file_sha256=command.sha256,
                             size_bytes=command.size_bytes,
                             source_path=command.path,
+                            team_id=getattr(command, "team_id", "legacy"),
                         )
                     )
         except Exception as exc:

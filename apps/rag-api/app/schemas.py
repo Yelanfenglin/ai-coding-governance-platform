@@ -146,6 +146,7 @@ class _QuestionScopeModel(_RequestModel):
     question: str
     product: str | None = None
     version: str | None = None
+    team_id: str = "legacy"
     top_k: Annotated[int, Field(ge=1, le=TOP_K_PROTOCOL_MAX)] = 8
 
     @field_validator("question", mode="before")
@@ -166,6 +167,18 @@ class _QuestionScopeModel(_RequestModel):
         if value is None:
             return None
         return normalize_version(value)  # type: ignore[arg-type]
+
+    @field_validator("team_id", mode="before")
+    @classmethod
+    def clean_team_id(cls, value: object) -> str:
+        if value is None:
+            return "legacy"
+        text = str(value).strip()
+        if not text:
+            raise ValueError("team_id must not be empty")
+        if len(text) > 128:
+            raise ValueError("team_id must be at most 128 characters")
+        return text
 
 
 class QueryRequest(_QuestionScopeModel):

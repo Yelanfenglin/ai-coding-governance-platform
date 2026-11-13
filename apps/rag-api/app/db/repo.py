@@ -30,6 +30,7 @@ class DocumentCreateData:
     title: str
     filename: str
     file_sha256: str
+    team_id: str = "legacy"
     product_family: str | None = None
     source_url: str | None = None
     stored_by: str | None = None
@@ -43,6 +44,7 @@ class DocumentFilters:
     version: str | None = None
     current: bool | None = None
     status: DocumentStatus | None = None
+    team_id: str | None = None
     limit: int = 100
     offset: int = 0
 
@@ -75,6 +77,7 @@ class ChunkRecord:
 class SearchScope:
     product: str | None = None
     version: str | None = None
+    team_id: str = "legacy"
 
 
 class RagRepository:
@@ -95,6 +98,7 @@ class RagRepository:
         document = Document(
             id=uuid4(),
             product=data.product,
+            team_id=getattr(data, "team_id", "legacy"),
             product_family=getattr(data, "product_family", None),
             version=data.version,
             language=data.language,
@@ -125,6 +129,8 @@ class RagRepository:
         statement = select(Document)
         if filters.product is not None:
             statement = statement.where(Document.product == filters.product)
+        if filters.team_id is not None:
+            statement = statement.where(Document.team_id == filters.team_id)
         if filters.version is not None:
             statement = statement.where(Document.version == filters.version)
         if filters.current is not None:
@@ -247,6 +253,7 @@ class RagRepository:
             statement = select(Document).where(
                 Document.current.is_(True),
                 Document.status == DocumentStatus.PARSED,
+                Document.team_id == scope.team_id,
             )
             if scope.product is not None:
                 statement = statement.where(Document.product == scope.product)
@@ -265,6 +272,7 @@ class RagRepository:
                 Document.status.in_(
                     (DocumentStatus.PARSED, DocumentStatus.SUPERSEDED)
                 ),
+                Document.team_id == scope.team_id,
             )
             if scope.product is not None:
                 successful = successful.where(Document.product == scope.product)
