@@ -57,6 +57,13 @@ class Settings(BaseSettings):
     planner_model: str = ""
     generation_failure_mode: Literal["error", "retrieval-only"] = "error"
 
+    # A1a 模型网关：每 scope 窗口内的 token 配额。0 = 不限制（默认，保持旧行为）。
+    # memory 后端单实例够用；redis 用于多副本共享，不可用时自动回退 memory。
+    llm_token_quota: int = 0
+    llm_quota_window_seconds: int = 3600
+    llm_quota_backend: Literal["memory", "redis"] = "memory"
+    redis_url: SecretStr = SecretStr("")
+
     paddle_cache: Path = Path("artifacts/paddlex")
     paddle_layout_model: str = "PP-DocLayoutV3"
     paddle_ocr_tier: str = "small"

@@ -542,6 +542,28 @@ async def _build_runtime_resources(
             available,
         )
     if llm_provider is not None:
+        # A1a 模型网关：quota=0 时不包装，行为与旧版完全一致。
+        quota_limit = int(_setting(settings, "llm_token_quota", 0) or 0)
+        if quota_limit > 0:
+            from .model_ai.gateway import ModelGateway, build_quota_backend
+
+            raw_redis = _setting(settings, "redis_url", "")
+            redis_url = (
+                raw_redis.get_secret_value()
+                if hasattr(raw_redis, "get_secret_value") else str(raw_redis or "")
+            )
+            llm_provider = ModelGateway(
+                llm_provider,
+                quota=build_quota_backend(
+                    settings,
+                    backend=str(_setting(settings, "llm_quota_backend", "memory")),
+                    redis_url=redis_url,
+                    window_seconds=int(
+                        _setting(settings, "llm_quota_window_seconds", 3600)
+                    ),
+                ),
+                token_limit=quota_limit,
+            )
         runtime["llm_provider"] = llm_provider
     available["llm_provider"] = llm_provider
 

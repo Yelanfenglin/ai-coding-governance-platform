@@ -1,0 +1,20 @@
+# 仓库根没有 pyproject.toml；给根目录与 scripts/ 一个统一配置，
+# 与三个 app 的 [tool.ruff] 保持一致。子目录的 pyproject.toml 优先于本文件。
+target-version = "py312"
+line-length = 120
+
+# 根目录扫描必须跳过虚拟环境、前端依赖、构建产物与临时依赖目录，
+# 否则 `ruff check .` 会去扫 output/wsdeps 等目录，慢且报无关错误。
+extend-exclude = [
+  "output",
+  "**/.venv",
+  "**/node_modules",
+  "**/dist",
+  "**/.ruff_cache",
+  "**/__pycache__",
+]
+
+[lint]
+select = ["E", "F", "I", "UP", "B"]
+# FastAPI 依赖注入在签名默认值里用 Depends 是惯用法
+ignore = ["B008"]

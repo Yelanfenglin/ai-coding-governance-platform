@@ -421,3 +421,32 @@ A0b 验收（agent-runtime venv）：
 PYTHONPATH=apps/agent-runtime apps/agent-runtime/.venv/Scripts/python.exe scripts/verify_a0b.py
 PYTHONPATH=apps/agent-runtime apps/agent-runtime/.venv/Scripts/python.exe scripts/verify_a0b_pitr.py
 ```
+
+## A1a 模型网关（第一批：配额 + 调用记录）
+
+rag-api 侧 `app/model_ai/gateway.py` 包一层 `LLMProvider`，不改 provider、不改
+`rag_service` 调用签名：
+
+- `RAG_LLM_TOKEN_QUOTA=0`（默认）时**不包装**，行为与旧版完全一致；
+- `>0` 时按 `scope` 固定窗口计 token（当前 `global`；将来把 team_id 传进 scope 即按团队）。
+  超限抛 `QuotaExceeded`，调用方应按 429 处理，**不要**当成 provider 故障走 retrieval-only 降级；
+- provider 失败**不扣配额**（避免一次故障把窗口烧光、放大成长期不可用），并记录
+  `model_call` 日志：scope/model/outcome/latency/tokens/error，**不含 prompt/answer 正文**；
+- 后端 `memory`（默认）或 `redis`；Redis 未安装/连不上自动回退 memory，不拖垮主链路。
+
+单测 8 条：透传与记录、超限不调用 provider、故障回退配额、degraded 记录、配额边界、
+后端回退、Redis 缺配置报错、token 估算。
+
+**A1a 待办**：RAG ACL 需要先给 rag-api 引入 team 维度（当前 `QueryRequest` 只有
+product/version）；审批流需要新表 + 状态机 + 端点。两者都依赖 control-api 的团队模型，
+建议各自单独一批，不要和网关混在一起。
+
+## 一次性验收
+
+```bash
+python scripts/verify_all.py            # 三个 app pytest + ruff + SQL 守卫 + compose/协议守卫
+python scripts/verify_all.py --with-e2e # 追加 E2E/SSE/工件负测/A0b/PITR 五个真实容器脚本
+python scripts/verify_all.py --only control-api   # 按标签筛选
+```
+
+`verify_all.py` 统一超时、失败打印命令与输出尾部、最后给 PASS/FAIL 汇总并非零退出。
