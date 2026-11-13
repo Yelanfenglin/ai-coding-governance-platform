@@ -305,4 +305,12 @@ insert into control.projects (id, team_id, owner_id, slug, name)
 
 
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(main_async()))
+    try:
+        raise SystemExit(asyncio.run(main_async()))
+    finally:
+        try:
+            from e2e_env import restore_environment
+
+            restore_environment()
+        except Exception as exc:  # noqa: BLE001 - 清理失败不能掩盖测试结论
+            print(f"environment restore failed: {exc}", file=sys.stderr)

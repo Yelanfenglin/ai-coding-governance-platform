@@ -285,11 +285,12 @@ def _b64url_decode(text: str) -> bytes:
 
 
 if __name__ == "__main__":
-    if sys.platform == "win32":
-        loop = asyncio.SelectorEventLoop()
+    try:
+        raise SystemExit(asyncio.run(main_async()))
+    finally:
         try:
-            code = loop.run_until_complete(main_async())
-        finally:
-            loop.close()
-        raise SystemExit(code)
-    raise SystemExit(asyncio.run(main_async()))
+            from e2e_env import restore_environment
+
+            restore_environment()
+        except Exception as exc:  # noqa: BLE001 - 清理失败不能掩盖测试结论
+            print(f"environment restore failed: {exc}", file=sys.stderr)

@@ -305,4 +305,12 @@ insert into control.event_stream_cursors (stream_id, next_sequence)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    finally:
+        try:
+            from e2e_env import restore_environment
+
+            restore_environment()
+        except Exception as exc:  # noqa: BLE001 - 清理失败不能掩盖测试结论
+            print(f"environment restore failed: {exc}", file=sys.stderr)
