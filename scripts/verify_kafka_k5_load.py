@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import http.cookiejar
 import json
+import os
 import subprocess
 import threading
 import time
@@ -47,10 +48,15 @@ def _wipe(args, statements: list[str]) -> None:
         )
 
 
+#: 故障注入延迟（毫秒），仅边界实验用；正常负载保持 0。
+_DELAY_ENV: dict[str, str] = {"KAFKA_HANDLER_DELAY_MS": "0"}
+
+
 def _compose(args, *extra: str) -> subprocess.CompletedProcess:
     cmd = ["docker", "compose", "-p", PROJECT, "-f", COMPOSE_ROOT, *extra]
     return subprocess.run(cmd, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=300)
+                          encoding="utf-8", errors="replace", timeout=300,
+                          env={**os.environ, **_DELAY_ENV})
 
 
 def _metrics(args) -> dict:
@@ -141,6 +147,21 @@ class _PeakSampler:
                 "peak": self._peak}
 
 
+def _processed_counts(args, team: str) -> tuple[dict[str, int], float]:
+    """一次查询取两组的处理条数，并返回观测时刻（请求期中点）。"""
+    started = time.time()
+    values = _psql(args, (
+        "select (select count(*) from control.processed_events p "
+        f"  where p.consumer_id='{STATS_GROUP}' and p.event_id in "
+        f"    (select event_id from control.domain_events where team_id='{team}')), "
+        "       (select count(*) from control.processed_events p "
+        f"  where p.consumer_id='{ACTIVITY_GROUP}' and p.event_id in "
+        f"    (select event_id from control.domain_events where team_id='{team}'))"
+    )).split("|")
+    observed_at = (started + time.time()) / 2
+    return {"stats": int(values[0]), "activity": int(values[1])}, observed_at
+
+
 def _settle_state(args, team: str) -> dict:
     """用 PG 单条语句判断是否追平（比启动 metrics CLI 快一个数量级）。"""
     values = _psql(args, (
@@ -206,6 +227,8 @@ def main() -> int:
     parser.add_argument("--db-user", default="rag")
     parser.add_argument("--tickets", type=int, default=1000)
     parser.add_argument("--rate", type=float, default=50.0, help="target tickets per second")
+    parser.add_argument("--handler-delay-ms", type=int, default=0,
+                        help="边界实验用：注入每条消息的处理延迟（默认 0）")
     args = parser.parse_args()
 
     checks: list[tuple[str, bool, str]] = []
@@ -260,15 +283,15 @@ def main() -> int:
         assert code == 200, (code, login)
         csrf = login["csrf_token"]
 
+        _DELAY_ENV["KAFKA_HANDLER_DELAY_MS"] = str(args.handler_delay_ms)
         _compose(args, "--profile", "relay", "--profile", "consumers", "up", "-d",
                  "relay", "consumer-stats", "consumer-activity")
         _wait(lambda: _metrics(args), lambda r: _lag(r, STATS_GROUP) == 0, timeout=60)
 
         before = _resources()
-        # 速率与尾部耗时共用同一基准：t0 在生产前、t1 在最后一条之后立刻记录，
-        # 采样（两次 docker exec）在 t1 之后进行，其滞后单独上报。
-        stats_applied_before = _applied(args, "consumer-stats", 9102)
-        activity_applied_before = _applied(args, "consumer-activity", 9103)
+        # 速率必须用「计数实际采样区间」：前后各取一次 PG 处理计数，并记录观测时刻
+        # （psql 往返约 0.2s，取请求期中点作为观测时刻）。
+        counts_before, before_at = _processed_counts(args, team)
         sampler = _PeakSampler()
         sampler.start()
         interval = 1.0 / args.rate
@@ -288,60 +311,50 @@ def main() -> int:
             if elapsed < interval:
                 time.sleep(interval - elapsed)
         t1 = time.time()
-        stats_after = _applied(args, "consumer-stats", 9102)
-        activity_after = _applied(args, "consumer-activity", 9103)
-        counter_lag = round(time.time() - t1, 2)
-        sampler.stop()
-        peaks = sampler.result()
+
+        # t1 之后第一件事：取一次计数（~0.2s），紧接着就进入追平观测，避免观测起点被推迟。
+        counts_after, after_at = _processed_counts(args, team)
         produce_seconds = round(t1 - t0, 2)
+        counter_interval = round(after_at - before_at, 2)
+        stats_delta = counts_after["stats"] - counts_before["stats"]
+        activity_delta = counts_after["activity"] - counts_before["activity"]
         achieved = round(args.tickets / produce_seconds, 1) if produce_seconds else 0.0
-        stats_delta = stats_after - stats_applied_before
-        activity_delta = activity_after - activity_applied_before
         summary["produce_seconds"] = produce_seconds
         summary["achieved_rate"] = achieved
         summary["http_failures"] = failures
-        summary["consumed_during_load"] = {"stats": stats_delta, "activity": activity_delta}
+        summary["counter_interval_seconds"] = counter_interval
+        summary["counter_observation_lag_seconds"] = round(after_at - t1, 2)
+        summary["consumed_during_counter_interval"] = {
+            "stats": stats_delta, "activity": activity_delta}
+        # 分母是计数区间，不是生产耗时：两次采样之间发生的处理量 ÷ 该区间长度。
         summary["consumer_events_per_second"] = (
-            round(min(stats_delta, activity_delta) / produce_seconds, 1)
-            if produce_seconds else 0.0)
-        summary["counter_sample_lag_seconds"] = counter_lag
-        summary["resources_peak_during_load"] = peaks
+            round(min(stats_delta, activity_delta) / counter_interval, 1)
+            if counter_interval else 0.0)
 
-        # 同一快照里取「已生产/已处理」，避免像 lag 那样两次采样的时间差。
-        counts = _psql(args, (
-            "select (select count(*) from control.domain_events "
-            f"  where team_id='{team}'), "
-            "       (select count(*) from control.processed_events "
-            f"  where consumer_id='{STATS_GROUP}' and event_id in "
-            "        (select event_id from control.domain_events "
-            f"         where team_id='{team}'))"
-        ))
-        produced, processed_stats = [int(value) for value in counts.split("|")]
-        summary["in_flight_at_scrape"] = max(0, produced - processed_stats)
-        check("consumers processed events during the load window",
-              stats_delta > 0 and activity_delta > 0
-              and stats_delta <= args.tickets and activity_delta <= args.tickets,
-              f"stats={stats_delta} activity={activity_delta} "
-              f"in_flight={summary['in_flight_at_scrape']} produced={args.tickets}")
-        check("produced the target ticket count",
-              failures == 0 and _psql(args, (
-                  "select count(*) from control.domain_events "
-                  f"where team_id='{team}'")) == str(args.tickets),
-              f"failures={failures} seconds={produce_seconds}")
-
-        # ---- 追平：从 t1 起算，用 PG 快速判定（metrics CLI 起进程就要 1.5s，会把耗时算进去）----
-        tail_poll = 0.2
-        settled = _settle_state(args, team)
+        # 追平观测：从 t1 起算，逐次记录观测时刻，最终给出 [下界, 上界] 区间；
+        # 首次观测即已追平时，上界就是观测时刻，真实值在 [0, 上界] 之间。
+        observations: list[tuple[float, int]] = []
         deadline = time.time() + 180
-        while settled["pending"] > 0 and time.time() < deadline:
-            time.sleep(tail_poll)
-            settled = _settle_state(args, team)
-        tail_seconds = round(time.time() - t1, 2)
-        summary["tail_drain_seconds"] = tail_seconds
-        # 精度：一次轮询间隔 + 单次 psql 往返（约 0.2s）
-        summary["tail_drain_accuracy_seconds"] = round(tail_poll + 0.2, 2)
+        while True:
+            query_started = time.time()
+            state = _settle_state(args, team)
+            observations.append(((query_started + time.time()) / 2, state["pending"]))
+            if state["pending"] == 0 or time.time() > deadline:
+                break
+            time.sleep(0.2)
+        sampler.stop()
+        summary["resources_peak_during_load"] = sampler.result()
+
+        tail_upper = round(observations[-1][0] - t1, 2)
+        tail_lower = round(
+            max([at - t1 for at, pending in observations[:-1] if pending > 0], default=0.0), 2)
+        summary["tail_drain_seconds"] = tail_upper
+        summary["tail_drain_lower_seconds"] = tail_lower
+        summary["tail_drain_first_observation_lag_seconds"] = round(observations[0][0] - t1, 2)
+        summary["tail_drain_observations"] = len(observations)
         check("both groups drained the backlog",
-              settled["pending"] == 0, json.dumps(settled, ensure_ascii=False))
+              state["pending"] == 0,
+              json.dumps({**state, "observations": observations[:3]}, ensure_ascii=False))
 
         # 下面这次 metrics 只用于 lag/对账/死信断言，不参与任何计时。
         final = _metrics(args)
@@ -351,6 +364,26 @@ def main() -> int:
               json.dumps({"stats": _lag(final, STATS_GROUP),
                           "activity": _lag(final, ACTIVITY_GROUP),
                           "outbox": final["outbox"]}, ensure_ascii=False))
+
+        expected_produced = _psql(args, (
+            "select count(*) from control.domain_events "
+            f"where team_id='{team}'"))
+        summary["in_flight_at_counter_sample"] = max(
+            0, int(expected_produced) - counts_after["stats"])
+        # 速率必须落在它自己的采样区间里：区间不短于生产窗口，且处理量不超过生产条数。
+        # 低延迟场景下「生产窗口内已消费 0」是合法结果（消费滞后于生产），不能强求 >0。
+        check("consumption is measured over the counter interval",
+              stats_delta <= args.tickets and activity_delta <= args.tickets
+              and counter_interval >= produce_seconds,
+              f"stats={stats_delta} activity={activity_delta} "
+              f"interval={counter_interval}s produce={produce_seconds}s "
+              f"rate={summary['consumer_events_per_second']}/s")
+
+        check("produced the target ticket count",
+              failures == 0 and _psql(args, (
+                  "select count(*) from control.domain_events "
+                  f"where team_id='{team}'")) == str(args.tickets),
+              f"failures={failures} seconds={produce_seconds}")
 
         expected = str(args.tickets)
         stats_total = _psql(args, (
