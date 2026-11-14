@@ -454,3 +454,19 @@ def test_failure_in_one_partition_does_not_drop_other_batches() -> None:
     assert stats["applied"] == 1
     assert fake.commits and fake.commits[0][good_tp] == 1
     assert bad_tp not in fake.commits[0]
+
+
+def test_unhashable_enum_value_is_dead_lettered_not_raised() -> None:
+    """合约校验必须把 `from=[]` 判为 ContractError → DLQ，而不是抛 TypeError 卡住分区。"""
+    tp = _TP(0)
+    envelope = _envelope()
+    envelope["event_type"] = "ticket.status_changed"
+    envelope["payload"] = {"from": [], "to": "RUNNING"}
+    consumer, fake, pub = _consumer(
+        _Session(), {tp: [_Msg(0, json.dumps(envelope).encode())]}, _noop, tp=tp)
+    stats = asyncio.run(consumer.poll_once())
+
+    assert stats["dead"] == 1 and stats["paused"] == 0
+    assert pub.published[0]["error_category"] == "contract"
+    assert "envelope" not in pub.published[0]
+    assert _offset(fake, tp) == 1

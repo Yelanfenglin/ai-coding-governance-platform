@@ -133,13 +133,15 @@ def _filter_payload(event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
             except ValueError as exc:
                 raise ContractError(f"{event_type}.{key} must be a UUID") from exc
         elif key in ("from", "to"):
-            if value not in TICKET_STATES:
+            # 先判类型再查枚举：`[]` 之类不可哈希值在集合判断里会抛 TypeError，
+            # 绕过 ContractError → DLQ 的路径，把分区卡死。
+            if not isinstance(value, str) or value not in TICKET_STATES:
                 raise ContractError(f"{event_type}.{key} must be a ticket state")
         elif key == "previous_state":
-            if value not in ASSIGNMENT_STATES:
+            if not isinstance(value, str) or value not in ASSIGNMENT_STATES:
                 raise ContractError(f"{event_type}.{key} must be an assignment state")
         elif key == "prompt_storage":
-            if value not in PROMPT_STORAGE_VALUES:
+            if not isinstance(value, str) or value not in PROMPT_STORAGE_VALUES:
                 raise ContractError(f"{event_type}.{key} has an invalid value")
         elif key == "auto_created":
             if not isinstance(value, bool):

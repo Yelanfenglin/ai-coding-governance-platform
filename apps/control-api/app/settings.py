@@ -84,6 +84,8 @@ class Settings(BaseSettings):
     # K4 定向重放：读死信用的临时 group 前缀与空闲退出时间。
     kafka_replay_reader_group_prefix: str = "lab-replay-reader"
     kafka_replay_idle_seconds: float = 3.0
+    # K5：进程内 Prometheus 指标端点端口（0 = 关闭）。每个 worker 一个端口。
+    kafka_metrics_port: int = 0
 
 
 settings = Settings()

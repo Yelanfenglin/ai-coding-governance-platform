@@ -194,6 +194,57 @@ def main() -> int:
               steady["reconciliation"]["consistent"] is True,
               json.dumps(steady["reconciliation"], ensure_ascii=False)[:300])
 
+        # ---- 2b. 指标口径：只统计本 destination；对账取团队并集 ----
+        _psql(args, (
+            "insert into control.outbox_events(team_id,event_id,destination,state,created_at) "
+            "select team_id, event_id, 'dispatch', 'pending', now() - interval '1 hour' "
+            f"from control.domain_events where team_id='{team}' limit 1"))
+        scoped = _metrics(args)
+        check("outbox metrics ignore other destinations",
+              scoped["outbox"]["backlog"] == 0
+              and scoped["outbox"]["oldest_unfinished_age_seconds"] < 5,
+              json.dumps(scoped["outbox"]))
+
+        orphan_team = str(uuid.uuid4())
+        _psql(args, (
+            "insert into control_lab.ticket_event_stats"
+            "  (team_id, event_date, event_type, event_count) "
+            f"values ('{orphan_team}', current_date, 'ticket.created', 1)"))
+        union = _metrics(args)
+        check("reconciliation reports projection-only teams",
+              union["reconciliation"]["consistent"] is False
+              and any(t["team_id"] == orphan_team
+                      for t in union["reconciliation"]["mismatched"]),
+              json.dumps(union["reconciliation"], ensure_ascii=False)[:300])
+        _wipe(args, [
+            f"delete from control_lab.ticket_event_stats where team_id='{orphan_team}'",
+            f"delete from control.outbox_events where team_id='{team}' "
+            "and destination='dispatch'",
+        ])
+
+        def scrape(container: str, port: int) -> str:
+            result = subprocess.run(
+                ["docker", "exec", container, "python", "-c",
+                 "import urllib.request;"
+                 f"print(urllib.request.urlopen('http://127.0.0.1:{port}/metrics',"
+                 "timeout=5).read().decode())"],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=60)
+            return result.stdout
+
+        consumer_metrics = scrape("governance-kafka-lab-consumer-stats-1", 9102)
+        check("consumer exposes prometheus metrics",
+              "kafka_events_handled_total" in consumer_metrics
+              and "kafka_rebalances_total" in consumer_metrics
+              and "kafka_event_handle_seconds_count" in consumer_metrics
+              and "kafka_offset_commits_total" in consumer_metrics,
+              consumer_metrics[:300])
+        relay_metrics = scrape("governance-kafka-lab-relay-1", 9101)
+        check("relay exposes publish metrics",
+              "kafka_relay_publish_total" in relay_metrics
+              and "kafka_relay_publish_seconds_count" in relay_metrics,
+              relay_metrics[:300])
+
         # ---- 3. 停掉统计组：它积压，活动组照常 ----
         _compose(args, "--profile", "consumers", "stop", "consumer-stats")
         produce(args.batch)

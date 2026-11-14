@@ -1,0 +1,59 @@
+# 观测栈：Prometheus + Grafana，抓取实验栈三个 worker 的 /metrics。
+# 与实验栈共用网络 governance-kafka-lab-net；独立 project，端口只绑 127.0.0.1。
+#
+#   docker compose -p governance-kafka-lab-obs -f infra/kafka/observability/compose.yaml up -d
+#   Grafana:    http://127.0.0.1:13000  (admin / kafka-lab)
+#   Prometheus: http://127.0.0.1:19090
+name: governance-kafka-lab-obs
+
+services:
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2h
+      - --web.enable-lifecycle
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:19090:9090"
+    networks: [kafka-lab]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9090/-/ready >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: kafka-lab
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:13000:3000"
+    networks: [kafka-lab]
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+
+networks:
+  kafka-lab:
+    name: governance-kafka-lab-net
+    external: true
+
+volumes:
+  prometheus-data:
+    name: governance-kafka-lab-obs-prometheus
+  grafana-data:
+    name: governance-kafka-lab-obs-grafana

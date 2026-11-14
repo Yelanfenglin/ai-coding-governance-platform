@@ -25,14 +25,16 @@ class _Result:
 class _Session:
     def __init__(self, *, dead: bool = False) -> None:
         self.dead = dead
-        self.queries: list[str] = []
+        self.queries: list[tuple[str, dict]] = []
 
     async def execute(self, statement: Any, params: Any = None):
         sql = str(statement)
-        self.queries.append(sql)
-        if "from control.outbox_events group by state" in sql:
+        self.queries.append((sql, dict(params or {})))
+        if "group by state" in sql:
+            self.outbox_params = dict(params or {})
             return _Result([("pending", 3), ("processing", 1), ("done", 10)])
         if "min(created_at)" in sql:
+            self.age_params = dict(params or {})
             return _Result([(12.5,)])
         if "from control.processed_events" in sql:
             return _Result([("lab-ticket-stats-v1", 10), ("lab-ticket-activity-v1", 10)])
@@ -84,7 +86,21 @@ def test_reconciliation_flags_mismatch() -> None:
     assert broken["reconciliation"]["mismatched"][0]["stats_count"] == 9
 
 
-def test_reconcile_query_is_scoped_to_destination() -> None:
+def test_all_queries_are_scoped_to_destination() -> None:
+    """Outbox 计数/年龄与对账都必须只统计当前 destination。"""
     session = _Session()
     asyncio.run(_db_metrics(lambda: _Ctx(session), "kafka.ticket-events.v1"))
-    assert any("o.destination = :dest" in sql for sql in session.queries)
+    sqls = [sql for sql, _ in session.queries]
+    assert all("destination = :dest" in sql for sql in sqls if "outbox_events" in sql), sqls
+    assert any("o.destination = :dest" in sql for sql in sqls)
+    assert session.outbox_params.get("dest") == "kafka.ticket-events.v1"
+    assert session.age_params.get("dest") == "kafka.ticket-events.v1"
+
+
+def test_reconciliation_uses_team_union() -> None:
+    """只从源表左连接会漏掉「投影有、源事件没有」的团队。"""
+    session = _Session()
+    asyncio.run(_db_metrics(lambda: _Ctx(session), "kafka.ticket-events.v1"))
+    sql = next(sql for sql, _ in session.queries if "with source as" in sql)
+    assert "union select team_id from stats" in sql
+    assert "union select team_id from activity" in sql

@@ -117,3 +117,27 @@ def test_canonical_json_and_hash_stable() -> None:
     env = _build()
     assert canonical_json(env) == canonical_json(dict(reversed(list(env.items()))))
     assert content_hash(env) == content_hash(dict(env))
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("from", []), ("to", {}), ("previous_state", []), ("prompt_storage", [])],
+)
+def test_unhashable_enum_values_are_contract_errors(field: str, value: object) -> None:
+    """`from=[]` 这类不可哈希值不能被集合判断抛 TypeError（会绕过 DLQ 路径卡死分区）。"""
+    payload: dict[str, object] = {"from": "RUNNING", "to": "RUNNING"}
+    payload[field] = value
+    with pytest.raises(ContractError, match=field):
+        build_envelope(
+            team_id=uuid4(), ticket_id=uuid4(), ticket_sequence=1,
+            event_type="ticket.status_changed", payload=payload,
+        )
+
+
+def test_consumer_side_validation_rejects_unknown_fields() -> None:
+    envelope = _build()
+    envelope_with_extra = dict(envelope, prompt="secret")
+    with pytest.raises(ContractError, match="unknown fields"):
+        contracts.validate_envelope(envelope_with_extra)
+    with pytest.raises(ContractError, match="unknown fields"):
+        contracts.validate_envelope(dict(envelope, payload={"prompt": "secret"}))

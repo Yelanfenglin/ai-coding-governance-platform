@@ -127,6 +127,7 @@ services:
       CONTROL_KAFKA_RELAY_DATABASE_URL: postgresql+psycopg://control_relay:kafka-lab-dev@postgres:5432/kafka_lab
       CONTROL_KAFKA_EVENTS_ENABLED: "true"
       CONTROL_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      CONTROL_KAFKA_METRICS_PORT: "9101"
     command: ["python", "-m", "app.kafka.relay", "--interval", "0.5"]
     # 镜像自带的是 HTTP 健康检查，relay 不监听端口，必须显式关闭。
     healthcheck:
@@ -147,6 +148,7 @@ services:
       CONTROL_DATABASE_URL: postgresql+psycopg://rag:kafka-lab-pg@postgres:5432/kafka_lab
       CONTROL_KAFKA_STATS_DATABASE_URL: postgresql+psycopg://kafka_stats:kafka-lab-dev@postgres:5432/kafka_lab
       CONTROL_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      CONTROL_KAFKA_METRICS_PORT: "9102"
     command: ["python", "-m", "app.kafka.consumer", "--group", "stats", "--interval", "0.5"]
     healthcheck:
       disable: true
@@ -165,6 +167,7 @@ services:
       CONTROL_DATABASE_URL: postgresql+psycopg://rag:kafka-lab-pg@postgres:5432/kafka_lab
       CONTROL_KAFKA_ACTIVITY_DATABASE_URL: postgresql+psycopg://kafka_activity:kafka-lab-dev@postgres:5432/kafka_lab
       CONTROL_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      CONTROL_KAFKA_METRICS_PORT: "9103"
     command: ["python", "-m", "app.kafka.consumer", "--group", "activity", "--interval", "0.5"]
     healthcheck:
       disable: true

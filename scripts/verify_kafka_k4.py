@@ -299,6 +299,22 @@ async def main_async() -> int:
               and f"k4-leak-canary-{suffix}" not in json.dumps(smuggled_record),
               json.dumps(smuggled_record, ensure_ascii=False)[:300])
 
+        # ---- 2d. 非法枚举类型（from=[]）必须按合约拒绝，不能抛 TypeError 卡住分区 ----
+        bad_enum = dict(stored, event_type="ticket.status_changed",
+                        payload={"from": [], "to": "RUNNING"})
+        enum_raw = json.dumps(bad_enum, sort_keys=True, separators=(",", ":")).encode()
+        enum_sha = hashlib.sha256(enum_raw).hexdigest()
+        _produce(args, enum_raw.decode(), key=f"{team}:{first}")
+        enum_dlq = _wait(
+            lambda: [r for r in _dlq_records(args, STATS_DLQ)
+                     if r.get("record_sha256") == enum_sha],
+            lambda v: bool(v))
+        enum_record = (enum_dlq or [{}])[0]
+        check("invalid enum type is dead-lettered, not raised",
+              enum_record.get("error_category") == "contract"
+              and "envelope" not in enum_record,
+              json.dumps(enum_record, ensure_ascii=False)[:300])
+
         # ---- 3. 毒消息不阻塞分区 ----
         create_ticket()
         blocked = _wait(stats_total, lambda v: v == "3")

@@ -23,6 +23,7 @@ import json
 import logging
 import signal
 import sys
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -31,6 +32,7 @@ from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from ..settings import settings
+from . import telemetry
 from .contracts import MAX_ENVELOPE_BYTES, ContractError, content_hash, validate_envelope
 from .dlq import DlqPublisher, build_failure, dlq_topic, replay_topic
 from .projections import apply_ticket_activity, apply_ticket_stats
@@ -147,6 +149,12 @@ class EventConsumer:
         self._max_attempts = max(1, int(max_attempts))
         self._consumer: Any | None = None
         self._assigned: set[Any] = set()
+        # 预置 0：没流量时面板也显示 0，而不是 No data。
+        for outcome in ("applied", "duplicate", "dead"):
+            telemetry.seed("kafka_events_handled_total", outcome=outcome, group=group_id)
+        for name in ("kafka_offset_commits_total", "kafka_rebalances_total",
+                     "kafka_consumer_paused_total"):
+            telemetry.seed(name, group=group_id)
 
     def _default_factory(self) -> Any:
         from aiokafka import AIOKafkaConsumer
@@ -213,11 +221,14 @@ class EventConsumer:
         # 随后的位点解析覆盖，实测仍会抛 NoOffsetForPartitionError。
         for tp in partitions:
             self._assigned.add(tp)
+        telemetry.inc("kafka_rebalances_total", group=self._group_id)
         logger.info("partitions assigned: %s", partitions)
 
     def _on_revoked(self, partitions: list[Any]) -> None:
         for tp in partitions:
             self._assigned.discard(tp)
+        if partitions:
+            telemetry.inc("kafka_rebalances_total", group=self._group_id)
         logger.info("partitions revoked: %s", partitions)
 
     # ---- 主循环 ---------------------------------------------------------
@@ -242,12 +253,19 @@ class EventConsumer:
             failed_at: int | None = None
             for message in messages:
                 stats["messages"] += 1
+                started_at = time.perf_counter()
                 try:
                     outcome = await self._handle(message)
                 except Exception:  # noqa: BLE001 - DLQ/存储不可用：只暂停这个分区
                     stats["paused"] = 1
+                    telemetry.inc("kafka_consumer_paused_total", group=self._group_id)
                     failed_at = message.offset
                     break
+                telemetry.observe(
+                    "kafka_event_handle_seconds", time.perf_counter() - started_at,
+                    group=self._group_id)
+                telemetry.inc(
+                    "kafka_events_handled_total", outcome=outcome, group=self._group_id)
                 stats[outcome] += 1
                 last_offset = message.offset
             if last_offset is not None and tp in self._assigned:
@@ -285,6 +303,7 @@ class EventConsumer:
         payload = {tp: OffsetAndMetadata(offset, "")} if OffsetAndMetadata else {tp: offset}
         try:
             await consumer.commit(payload)
+            telemetry.inc("kafka_offset_commits_total", group=self._group_id)
         except Exception:  # noqa: BLE001 - 重平衡后位点归属可能已变，重放由幂等兜底
             logger.warning("offset commit failed for %s@%s", tp, offset, exc_info=True)
 
@@ -479,6 +498,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     consumer, engine = build(args.group)
+    telemetry.start_http(settings.kafka_metrics_port)
 
     async def run() -> int:
         try:

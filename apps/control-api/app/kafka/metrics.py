@@ -29,14 +29,17 @@ logger = logging.getLogger("kafka.metrics")
 
 _OUTBOX_COUNTS = text(
     """
-select state, count(*) from control.outbox_events group by state
+select state, count(*) from control.outbox_events
+where destination = :dest
+group by state
 """
 )
 
 _OUTBOX_AGE = text(
     """
 select coalesce(extract(epoch from now() - min(created_at)), 0)
-from control.outbox_events where state in ('pending', 'processing')
+from control.outbox_events
+where destination = :dest and state in ('pending', 'processing')
 """
 )
 
@@ -64,6 +67,8 @@ select (select coalesce(sum(event_count), 0) from control_lab.ticket_event_stats
 """
 )
 
+#: 对账必须取「源事件 / 统计投影 / 活动投影」的**团队并集**：只从源表左连接会漏掉
+#: 「源事件已清理但投影还在」的团队，从而把不一致报成一致。
 _RECONCILE = text(
     """
 with source as (
@@ -78,12 +83,17 @@ with source as (
   from control_lab.ticket_event_stats group by team_id
 ), activity as (
   select team_id, count(*) as rows from control_lab.ticket_activity group by team_id
+), teams as (
+  select team_id from source
+  union select team_id from stats
+  union select team_id from activity
 )
-select s.team_id, s.events, coalesce(st.counted, 0), coalesce(a.rows, 0)
-from source s
-left join stats st on st.team_id = s.team_id
-left join activity a on a.team_id = s.team_id
-order by s.team_id
+select t.team_id, coalesce(s.events, 0), coalesce(st.counted, 0), coalesce(a.rows, 0)
+from teams t
+left join source s on s.team_id = t.team_id
+left join stats st on st.team_id = t.team_id
+left join activity a on a.team_id = t.team_id
+order by t.team_id
 """
 )
 
@@ -94,8 +104,12 @@ def _stamp(value: object) -> str:
 
 async def _db_metrics(factory: async_sessionmaker[AsyncSession], destination: str) -> dict[str, Any]:
     async with factory() as session:
-        counts = {row[0]: int(row[1]) for row in (await session.execute(_OUTBOX_COUNTS)).all()}
-        age = float((await session.execute(_OUTBOX_AGE)).scalar() or 0)
+        counts = {
+            row[0]: int(row[1])
+            for row in (await session.execute(_OUTBOX_COUNTS, {"dest": destination})).all()
+        }
+        age = float(
+            (await session.execute(_OUTBOX_AGE, {"dest": destination})).scalar() or 0)
         processed = {
             row[0]: int(row[1]) for row in (await session.execute(_PROCESSED)).all()
         }
@@ -190,11 +204,15 @@ async def _group_lag(group_id: str, topics: list[str], bootstrap: str) -> dict[s
             })
         return {"group_id": group_id, "total": total, "by_partition": by_partition}
     finally:
-        for client in (consumer, admin):
-            try:
-                await client.stop()
-            except BaseException:  # noqa: BLE001 - 清理阶段不影响结果
-                logger.warning("metrics client stop failed", exc_info=True)
+        # aiokafka 0.12：consumer 用 stop()，Admin 用 close()（没有 stop）。
+        try:
+            await consumer.stop()
+        except BaseException:  # noqa: BLE001 - 清理阶段不影响结果
+            logger.warning("metrics consumer stop failed", exc_info=True)
+        try:
+            await admin.close()
+        except BaseException:  # noqa: BLE001
+            logger.warning("metrics admin close failed", exc_info=True)
 
 
 def _group_specs() -> list[dict[str, Any]]:

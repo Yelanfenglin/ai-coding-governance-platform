@@ -273,8 +273,61 @@ K5 实测 `scripts/verify_kafka_k5.py` **11/11**（真实 PG + Kafka，25+25 个
 | 重启统计组 | lag 归零，投影 50/50，追平 **0.9s** |
 | 正常负载 | 无死信，对账一致 |
 
-> 负载规模是实验栈可快速复现的 50 个工单；计划里的 1,000 工单 / 50 events/s 需要
-> 独立压测机与更长观察窗口，本轮未做，也不在报告里声称吞吐数字。
+**进程内指标（Prometheus / Grafana）**
+
+三个 worker 各自在 `CONTROL_KAFKA_METRICS_PORT`（relay 9101 / stats 9102 / activity 9103）
+暴露 `/metrics` 标准 exposition 文本：
+
+| 指标 | 含义 |
+|---|---|
+| `kafka_events_handled_total{group,outcome}` | applied / duplicate / dead |
+| `kafka_event_handle_seconds_{sum,count}` | 单条处理耗时 |
+| `kafka_offset_commits_total{group}` | 位点提交次数 |
+| `kafka_consumer_paused_total{group}` | 因 DLQ/存储不可用暂停分区的次数 |
+| `kafka_rebalances_total{group}` | 分区分配/撤销次数 |
+| `kafka_relay_publish_total{result}` / `kafka_relay_publish_seconds` | 发布结果与耗时 |
+
+观测栈（Prometheus + Grafana，独立 project，端口只绑 127.0.0.1）：
+
+```bash
+docker compose -p governance-kafka-lab-obs -f infra/kafka/observability/compose.yaml up -d
+# Grafana    http://127.0.0.1:13000  (admin / kafka-lab)
+# Prometheus http://127.0.0.1:19090
+```
+
+看板 `Kafka / Kafka ticket-events 管道` 由 Grafana 自动加载（
+`observability/grafana/dashboards/kafka-pipeline.json`），9 个面板覆盖处理速率/重复占比/
+处理耗时/发布结果/发布耗时/重平衡/位点提交/分区暂停/死信。Outbox 年龄与两组 lag 是
+跨进程口径，由 `app.kafka.metrics` 给（Grafana 侧需要 PG exporter，本轮未接）。
+
+**故障矩阵（`scripts/verify_kafka_k5_faults.py`，11/11）**
+
+| 场景 | 结果 |
+|---|---|
+| `consumer-stats` 1→2→3 副本 | 每步重平衡后投影仍精确等于源事件（不重复、不丢失） |
+| 处理积压时 `kill -9`，重启 | 从已提交位点继续，最终追平；**连续 3 轮**均通过 |
+| 全过程 | 无死信（进程死亡不会被误判为坏消息） |
+
+**负载实验（`scripts/verify_kafka_k5_load.py`，6/6）**
+
+1000 个工单、目标 50/s（实测 42.8/s，受 HTTP 与单进程客户端限制）：
+
+| 指标 | 结果 |
+|---|---|
+| 发布延迟 p50 / p95 | **267ms / 502ms**（入队 → Broker ACK） |
+| 端到端 p50 / p95 | **311ms / 603ms**（入队 → 活动投影落库） |
+| 追平耗时 / 吞吐 | **0.7s** / 约 **1429 events/s** |
+| 资源占用（峰值后） | control-api 8.6% CPU / 90MiB，两个消费者 ~0.4% / 52MiB，relay 0.4% / 51MiB，Kafka 831MiB 常驻 |
+
+**K5 复验后的四处修复**
+
+1. 枚举字段（`from`/`to`/`previous_state`/`prompt_storage`）先判 `str` 再查集合：
+   `from=[]` 这类不可哈希值原来会抛 `TypeError`，绕过 `ContractError`→DLQ 路径卡死分区。
+2. 对账改为「源事件 / 统计 / 活动」三份数据的团队并集：只从源表左连接会漏掉
+   「投影有、源事件没有」的团队，把不一致报成一致。
+3. Outbox 计数与年龄按 `destination` 过滤：之前混入其他 destination 的 pending 行。
+4. `AIOKafkaAdminClient` 用 `close()`（0.12 没有 `stop()`），原来 `AttributeError` 被吞、
+   Admin 客户端实际未关闭。
 
 ## 下一步
 

@@ -22,6 +22,7 @@ import json
 import logging
 import signal
 import sys
+import time
 from typing import Any
 from uuid import uuid4
 
@@ -29,6 +30,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from ..settings import settings
+from . import telemetry
 from .contracts import canonical_json
 
 logger = logging.getLogger("kafka.relay")
@@ -222,6 +224,8 @@ class Relay:
         self._destination = destination or settings.kafka_destination
         self._topic = topic or settings.kafka_topic
         self._producer: Any | None = None
+        for result in ("ok", "retry", "dead"):
+            telemetry.seed("kafka_relay_publish_total", result=result)
 
     async def _ensure_producer(self) -> Any:
         if self._producer is not None:
@@ -264,11 +268,16 @@ class Relay:
             key = f"{envelope['team_id']}:{envelope['aggregate_id']}".encode()
             value = canonical_json(envelope).encode("utf-8")
             producer = await self._ensure_producer()
+            send_started = time.perf_counter()
             await asyncio.wait_for(
                 producer.send_and_wait(self._topic, value=value, key=key),
                 timeout=settings.kafka_relay_send_timeout_seconds,
             )
+            telemetry.observe(
+                "kafka_relay_publish_seconds", time.perf_counter() - send_started,
+                result="ok")
         except (ValueError, KeyError, TypeError) as exc:
+            telemetry.inc("kafka_relay_publish_total", result="dead")
             await self._mark("dead", claimed, error=type(exc).__name__)
             return {"claimed": True, "dead": True, "id": claimed["id"],
                     "error": type(exc).__name__}
@@ -277,11 +286,13 @@ class Relay:
                 # 超时后 Broker 可能已接收：重建 Producer，事件按未知处理，允许重复。
                 await self._reset_producer()
             backoff = backoff_seconds(claimed["attempts"])
+            telemetry.inc("kafka_relay_publish_total", result="retry")
             await self._mark("retry", claimed, error=type(exc).__name__, backoff=backoff)
             return {"claimed": True, "retried": True, "id": claimed["id"],
                     "attempts": claimed["attempts"], "backoff": backoff,
                     "error": type(exc).__name__}
 
+        telemetry.inc("kafka_relay_publish_total", result="ok")
         await self._mark("done", claimed)
         return {"claimed": True, "sent": True, "id": claimed["id"],
                 "event_id": claimed["event_id"]}
@@ -335,6 +346,7 @@ def main(argv: list[str] | None = None) -> int:
 
     engine, factory = _session_factory()
     relay = Relay(session_factory=factory)
+    telemetry.start_http(settings.kafka_metrics_port)
 
     async def run() -> int:
         try:
