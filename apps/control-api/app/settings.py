@@ -55,6 +55,23 @@ class Settings(BaseSettings):
     kafka_relay_poll_seconds: float = 0.5
     kafka_relay_send_timeout_seconds: int = 30
     kafka_relay_max_backoff_seconds: int = 30
+    # Producer 启停的时间上限：Broker 不可达时 aiokafka 的 start/stop 都可能久不返回，
+    # 不加上限会让 Outbox 行停在 processing、Relay 卡在重试路径上。
+    kafka_relay_producer_start_timeout_seconds: float = 10.0
+    kafka_relay_producer_stop_timeout_seconds: float = 5.0
+    # K2/K3 独立数据库账号（最小权限）。留空则回落到 database_url（超级用户，仅限本地调试）。
+    kafka_relay_database_url: str = ""
+    kafka_stats_database_url: str = ""
+    kafka_activity_database_url: str = ""
+    # K3 消费者：两组独立 group，关闭自动提交，PG 提交后才提交 offset。
+    kafka_stats_group_id: str = "lab-ticket-stats-v1"
+    kafka_activity_group_id: str = "lab-ticket-activity-v1"
+    kafka_consumer_max_poll_records: int = 100
+    # 必须显著大于单条最慢处理（含死信落库），否则处理中被踢出组、反复重平衡。
+    kafka_consumer_max_poll_interval_ms: int = 300_000
+    kafka_consumer_session_timeout_ms: int = 45_000
+    kafka_consumer_poll_seconds: float = 0.5
+    kafka_consumer_retry_max_backoff_seconds: int = 30
 
 
 settings = Settings()

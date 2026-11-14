@@ -9,6 +9,7 @@ from .db import SessionLocal, app_role_state, engine, set_app_role
 from .dispatch_gate import evaluate_dispatch_gate
 from .registry import registry
 from .routes.admin import router as admin_router
+from .routes.analytics import router as analytics_router
 from .routes.approvals import decide_router as approvals_decide_router
 from .routes.approvals import ticket_router as approvals_ticket_router
 from .routes.artifacts import router as artifacts_router
@@ -76,6 +77,7 @@ app.include_router(events_router)
 app.include_router(git_integrations_router)
 app.include_router(git_webhook_router)
 app.include_router(ws_router)
+app.include_router(analytics_router)
 
 
 @app.get("/health/live")

@@ -190,6 +190,22 @@ def _default_producer() -> Any:
     )
 
 
+async def _bounded_stop(producer: Any) -> None:
+    """关闭 Producer 必须有时间边界。
+
+    Broker 不可达时 aiokafka 的 `stop()` 要等发送任务与在途批次收尾，可能长时间不返回；
+    若在重试路径上直接 `await`，Outbox 行会一直停在 `processing`，直到租约过期才被回收。
+    这里给一个上限，超时就丢弃实例（引用已摘除），让后续认领用新 Producer。
+    """
+    timeout = max(0.5, float(settings.kafka_relay_producer_stop_timeout_seconds))
+    try:
+        await asyncio.wait_for(producer.stop(), timeout=timeout)
+    except TimeoutError:
+        logger.warning("producer.stop() exceeded %.1fs; abandoning instance", timeout)
+    except Exception:  # noqa: BLE001 - 关闭失败不影响主流程
+        logger.warning("producer.stop() failed; abandoning instance", exc_info=True)
+
+
 class Relay:
     def __init__(
         self,
@@ -208,17 +224,27 @@ class Relay:
         self._producer: Any | None = None
 
     async def _ensure_producer(self) -> Any:
-        if self._producer is None:
-            self._producer = self._producer_factory()
-            await self._producer.start()
+        if self._producer is not None:
+            return self._producer
+        # 先 start 成功再缓存：start 失败（Broker 不可达）时若提前缓存，后续每次都会
+        # 复用一个从未启动的实例，白白等到发送超时。
+        producer = self._producer_factory()
+        try:
+            await asyncio.wait_for(
+                producer.start(),
+                timeout=settings.kafka_relay_producer_start_timeout_seconds,
+            )
+        except BaseException:
+            await _bounded_stop(producer)
+            raise
+        self._producer = producer
         return self._producer
 
     async def _reset_producer(self) -> None:
-        if self._producer is not None:
-            try:
-                await self._producer.stop()
-            finally:
-                self._producer = None
+        # 先摘引用再停：即使 stop 超时/抛错，也不会继续复用这个实例。
+        producer, self._producer = self._producer, None
+        if producer is not None:
+            await _bounded_stop(producer)
 
     async def close(self) -> None:
         await self._reset_producer()
@@ -292,7 +318,10 @@ async def run_loop(relay: Relay, stop: asyncio.Event, poll_seconds: float) -> No
 
 
 def _session_factory() -> tuple[Any, async_sessionmaker[AsyncSession]]:
-    engine = create_async_engine(settings.database_url, pool_pre_ping=True)
+    # 优先用独立的 relay 账号（只有 outbox_events/domain_events 的权限），避免超级用户。
+    engine = create_async_engine(
+        settings.kafka_relay_database_url or settings.database_url, pool_pre_ping=True
+    )
     factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
     return engine, factory
 

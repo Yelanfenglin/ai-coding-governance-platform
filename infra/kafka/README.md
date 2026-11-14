@@ -130,7 +130,52 @@ Kafka 消息正文与 `domain_events.payload` 完全一致；Broker 不可用时
 `attempts` 递增、**不误标 done**；Broker 恢复后发送成功；processing 租约过期的行可
 被重新认领并发送（模拟 Relay 发完未标 done 即退出）。
 
+## K3：两个消费组与幂等投影
+
+- `app/kafka/consumer.py`：`enable_auto_commit=False`，一条消息的
+  `processed_events` 收件记录与业务投影**同一 PG 事务**，提交成功后才提交
+  offset（按分区连续，提到 `last+1`）。
+- 位点初始化：`auto_offset_reset='none'`，在 poll 前对没有 committed offset 的
+  分区 `seek_to_beginning`（放在 rebalance 回调里会被随后的位点解析覆盖，实测仍抛
+  `NoOffsetForPartitionError`）；`getmany` 抛该异常时再初始化一次并重试。
+- 去重与冲突：同 `(consumer_id, event_id)` 同内容 → 跳过投影；同 ID 不同
+  `payload_hash` → 死信台账 `control_lab.consumer_dead_letters`（只存脱敏摘要：
+  `detail`/`bytes`/`sha256`，不留原始正文）。
+- 故障分类：连接级故障（PG 不可用等）**不推进位点**，`seek` 回该条并退避；
+  其他错误重试 4 次（1/2/4s）后进死信，写成功才推进位点。
+- 投影（`control_lab` schema，不启用 RLS，查询 API 显式 `team_id` 过滤）：
+  - `ticket_event_stats` PK `(team_id, event_date, event_type)`，`event_count` 增量累加，
+    `event_date` 取信封 `occurred_at` 的 UTC 日期；
+  - `ticket_activity` PK `event_id`，`on conflict do nothing`，重放无副作用。
+- 查询 API：`GET /api/v1/teams/{team_id}/event-stats?from&to&event_type`、
+  `GET /api/v1/teams/{team_id}/activity?ticket_id&limit`。
+- 最小权限（迁移 `0012_kafka_projections`）：`control_relay`（outbox select/update +
+  domain_events select）、`kafka_stats`（processed_events select/insert + 统计表
+  select/insert/update）、`kafka_activity`（processed_events select/insert + 活动表
+  select/insert）；API 角色只有投影表只读；三者在 `verify_schema_0012.sql` 里有正负
+  授权断言。密码默认 `kafka-lab-dev`，仅实验栈使用。
+
+```bash
+# 两个消费组（compose profile，默认不启动）
+docker compose -p governance-kafka-lab -f infra/kafka/compose.yaml \
+  --profile relay --profile consumers up -d relay consumer-stats consumer-activity
+
+# 一次性排空（排障用；正常是常驻服务）
+docker exec governance-kafka-lab-consumer-stats-1 python -m app.kafka.consumer --group stats --once
+```
+
+K3 实测 `scripts/verify_kafka_k3.py` **21/21**（真实 PG + WSS + 常驻消费者）：
+relay 排空 Outbox；先只起活动组 → 活动投影到齐而统计表仍为空（两组独立推进）；
+再起统计组 → 计数与 `domain_events` 一致；两个查询 API 与库内口径一致且跨团队被拒；
+**重复投递同一信封不重复计数**；**坏消息被两组各写一条死信且不阻塞后续消息**；
+三个工作账号分别以 `control_relay`/`kafka_stats`/`kafka_activity` 连接、读不到
+`control.users`，且只有统计组能读统计表。
+
+> 迁移与演示栈：`0011`/`0012` 目前只应用到实验库（`kafka_lab`）。演示库
+> （`control`）仍停在 `0010`；重建演示栈前先跑 `alembic upgrade head`，否则
+> `/event-stats`、`/activity` 会因 `control_lab` 不存在而 500。
+
 ## 下一步
 
-K3：两个消费组（`lab-ticket-stats-v1` / `lab-ticket-activity-v1`）、`processed_events`
-幂等投影、只读查询 API，以及 `auto_offset_reset='none'` 下的位点初始化。
+K4：分区背压、DLQ topic + 定向 replay（把 `consumer_dead_letters` 换成
+`*.dlq.v1` / `*.replay.v1`，写 DLQ 拿到 ACK 后才推进源 offset）。

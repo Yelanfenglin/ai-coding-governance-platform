@@ -157,3 +157,91 @@ def test_claim_one_returns_payload() -> None:
 def test_claim_one_returns_none_when_empty() -> None:
     session = _Session(None)
     assert asyncio.run(claim_one(session, destination="d", worker_id="w")) is None
+
+
+def test_producer_stop_is_bounded(monkeypatch) -> None:
+    """P1 回归：Broker 不可达时 stop() 可能长期不返回，重试路径必须有时间边界。"""
+    import time
+
+    import app.kafka.relay as relay_module
+
+    monkeypatch.setattr(relay_module.settings, "kafka_relay_producer_stop_timeout_seconds", 0.2)
+
+    class _HangingStop(_Producer):
+        async def stop(self) -> None:
+            await asyncio.sleep(3600)
+
+    relay = Relay(session_factory=lambda: None, producer_factory=_HangingStop)
+    asyncio.run(relay._ensure_producer())
+    started = time.monotonic()
+    asyncio.run(relay.close())
+    assert time.monotonic() - started < 3.0
+    assert relay._producer is None
+
+
+def test_producer_start_is_bounded(monkeypatch) -> None:
+    import time
+
+    import app.kafka.relay as relay_module
+
+    monkeypatch.setattr(
+        relay_module.settings, "kafka_relay_producer_start_timeout_seconds", 0.2)
+
+    class _HangingStart(_Producer):
+        async def start(self) -> None:
+            await asyncio.sleep(3600)
+
+    relay = Relay(session_factory=lambda: None, producer_factory=_HangingStart)
+    started = time.monotonic()
+    try:
+        asyncio.run(relay._ensure_producer())
+    except TimeoutError:
+        pass
+    else:  # pragma: no cover - 明确失败而不是静默
+        raise AssertionError("start must time out")
+    assert time.monotonic() - started < 3.0
+    assert relay._producer is None
+
+
+def test_failed_start_is_not_cached() -> None:
+    """P2 回归：start 失败不得把实例写进缓存，下一次必须重建。"""
+    created: list[_Producer] = []
+
+    class _Flaky(_Producer):
+        async def start(self) -> None:
+            if len(created) == 1:
+                raise ConnectionError("broker unreachable")
+            await super().start()
+
+    def factory() -> _Flaky:
+        producer = _Flaky()
+        created.append(producer)
+        return producer
+
+    relay = Relay(session_factory=lambda: None, producer_factory=factory)
+    try:
+        asyncio.run(relay._ensure_producer())
+    except ConnectionError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("start failure must propagate")
+    assert relay._producer is None
+
+    producer = asyncio.run(relay._ensure_producer())
+    assert producer is created[-1] and producer.started is True
+    assert len(created) == 2
+
+
+def test_start_failure_returns_row_to_pending() -> None:
+    """启动失败按可重试处理：行回 pending、attempts 已递增，不误标 done。"""
+    team, ticket, event = str(uuid4()), str(uuid4()), str(uuid4())
+    session = _Session(_claim_row(team, ticket, event, attempts=1))
+
+    def _boom():
+        raise ConnectionError("broker down")
+
+    relay = Relay(session_factory=lambda: _Ctx(session), producer_factory=_boom,
+                  worker_id="w", destination="kafka.ticket-events.v1", topic="t")
+    result = asyncio.run(relay.run_once())
+    assert result["retried"] is True
+    assert not any("state = 'done'" in sql for sql, _ in session.calls)

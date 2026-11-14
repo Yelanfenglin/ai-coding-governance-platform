@@ -214,14 +214,26 @@ def main() -> int:
             "from control.domain_events d "
             "where d.event_id=o.event_id and o.team_id="
             f"'{team}' and d.aggregate_id='{fourth}'"))
-        reclaimed = _relay_once(args)
-        fourth_state = _psql(args, (
-            "select o.state from control.outbox_events o "
+        # 断言「最终被重认领」，而不是「第一次 poll 就认领」：另一个 Relay 持有行锁时
+        # SKIP LOCKED 会让本次 --once 返回 claimed=false，这不是租约语义的问题。
+        reclaimed: dict = {}
+        fourth_state = "processing"
+        for _ in range(4):
+            reclaimed = _relay_once(args)
+            fourth_state = _psql(args, (
+                "select o.state from control.outbox_events o "
+                "join control.domain_events d on d.event_id=o.event_id "
+                f"where o.team_id='{team}' and d.aggregate_id='{fourth}'"))
+            if fourth_state == "done":
+                break
+            time.sleep(2)
+        attempts = _psql(args, (
+            "select o.attempts from control.outbox_events o "
             "join control.domain_events d on d.event_id=o.event_id "
             f"where o.team_id='{team}' and d.aggregate_id='{fourth}'"))
         check("expired processing lease is reclaimed",
-              reclaimed.get("sent") is True and fourth_state == "done",
-              f"result={reclaimed} state={fourth_state}")
+              fourth_state == "done" and int(attempts) >= 2,
+              f"result={reclaimed} state={fourth_state} attempts={attempts}")
     finally:
         _wipe(args, [
             f"delete from control.ticket_events where team_id='{team}'",
