@@ -105,7 +105,32 @@ python scripts/verify_kafka_k1.py --base-url http://127.0.0.1:18090
 K1 实测：6/6（`ticket.created` 写 domain/outbox；payload 不含 prompt；rollback 三表无
 残留；重复入队同一 event_id 且各 1 行）。control-api 单测 218 passed。
 
+## K2：Outbox Relay
+
+- `app/kafka/relay.py`：短事务 `FOR UPDATE SKIP LOCKED` 认领 pending（到期）或
+  processing（租约过期）行，写 `claim_token`/`locked_until`/`attempts` 后提交；
+  锁释放后发送，ACK 后只更新 `id + claim_token + state='processing'` 匹配的行。
+- **发送正文 = `domain_events.payload` 里的完整信封**，不重新生成 event_id/时间/正文。
+- `enable_idempotence=True` + `acks=all`；发送超时视为「可能已送达」：重建 Producer、
+  回到 pending（有界指数退避 1/2/4…封顶 30s），允许重复，消费者按 event_id 去重。
+- 旧 `claim_token` 晚到更新 0 行，不能覆盖新认领者；合约/序列化错误标 `dead`。
+- 配置：`CONTROL_KAFKA_BOOTSTRAP_SERVERS`（容器 `kafka:9092`，宿主 `127.0.0.1:19092`）、
+  `CONTROL_KAFKA_RELAY_{CLAIM_LEASE_SECONDS,POLL_SECONDS,SEND_TIMEOUT_SECONDS,MAX_BACKOFF_SECONDS}`。
+
+```bash
+# 一次性发布（验证/排障）
+docker exec governance-kafka-lab-control-api-1 python -m app.kafka.relay --once
+
+# 常驻 Relay（compose profile，默认不启动）
+docker compose -p governance-kafka-lab -f infra/kafka/compose.yaml --profile relay up -d relay
+```
+
+K2 实测 `scripts/verify_kafka_k2.py` **7/7**：建单+取消两条 Outbox 被发送并标 done；
+Kafka 消息正文与 `domain_events.payload` 完全一致；Broker 不可用时回到 pending 且
+`attempts` 递增、**不误标 done**；Broker 恢复后发送成功；processing 租约过期的行可
+被重新认领并发送（模拟 Relay 发完未标 done 即退出）。
+
 ## 下一步
 
-K2：Relay 认领/发送/确认/租约回收（`app/kafka/relay.py`），Broker 地址
-`CONTROL_KAFKA_BOOTSTRAP_SERVERS`（默认 `127.0.0.1:19092`）。
+K3：两个消费组（`lab-ticket-stats-v1` / `lab-ticket-activity-v1`）、`processed_events`
+幂等投影、只读查询 API，以及 `auto_offset_reset='none'` 下的位点初始化。

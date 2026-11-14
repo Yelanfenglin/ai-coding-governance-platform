@@ -12,6 +12,7 @@ dependencies = [
   "pydantic-settings>=2.7,<3",
   "argon2-cffi>=23,<26",
   "cryptography>=43,<47",
+  "aiokafka==0.12.0",
 ]
 
 [project.optional-dependencies]

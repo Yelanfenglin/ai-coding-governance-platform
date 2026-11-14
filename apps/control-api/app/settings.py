@@ -48,6 +48,13 @@ class Settings(BaseSettings):
     kafka_topic: str = "lab.ticket-events.v1"
     # outbox_events.destination 的规范值；Relay 只发布该 destination。
     kafka_destination: str = "kafka.ticket-events.v1"
+    # K2 Relay：容器内用 kafka:9092，宿主进程用 127.0.0.1:19092。
+    kafka_bootstrap_servers: str = "127.0.0.1:19092"
+    kafka_relay_worker_id: str = "relay-1"
+    kafka_relay_claim_lease_seconds: int = 60
+    kafka_relay_poll_seconds: float = 0.5
+    kafka_relay_send_timeout_seconds: int = 30
+    kafka_relay_max_backoff_seconds: int = 30
 
 
 settings = Settings()

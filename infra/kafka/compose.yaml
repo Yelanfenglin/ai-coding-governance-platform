@@ -100,6 +100,8 @@ services:
       # 实验栈显式开启集成事件与 Outbox（普通部署默认 false）。
       # 注意：settings 统一用 CONTROL_ 前缀。
       CONTROL_KAFKA_EVENTS_ENABLED: "true"
+      # 容器内使用 PLAINTEXT listener；宿主进程用 127.0.0.1:19092。
+      CONTROL_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
     ports:
       - "127.0.0.1:18090:8090"
     networks: [kafka-lab]
@@ -113,6 +115,23 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+
+  # Relay：默认不启动（profile relay）；K2 验证用 `docker exec ... --once` 控制时序。
+  relay:
+    image: embedded-ai-coding-control-api:latest
+    build: ../../apps/control-api
+    profiles: ["relay"]
+    environment:
+      CONTROL_DATABASE_URL: postgresql+psycopg://rag:kafka-lab-pg@postgres:5432/kafka_lab
+      CONTROL_KAFKA_EVENTS_ENABLED: "true"
+      CONTROL_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    command: ["python", "-m", "app.kafka.relay", "--interval", "0.5"]
+    networks: [kafka-lab]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      kafka:
+        condition: service_healthy
 
 networks:
   kafka-lab:
