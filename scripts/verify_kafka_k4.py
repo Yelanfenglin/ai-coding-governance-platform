@@ -410,6 +410,16 @@ async def main_async() -> int:
             f"delete from control.users where id='{user}'",
         ])
 
+        # 兜底清扫：消费端可能在清理窗口内又写入几行，按「孤儿」再删一次。
+        _wipe(args, [
+            "delete from control_lab.ticket_event_stats s "
+            "where not exists (select 1 from control.teams t where t.id = s.team_id)",
+            "delete from control_lab.ticket_activity a "
+            "where not exists (select 1 from control.teams t where t.id = a.team_id)",
+            "delete from control.processed_events p "
+            "where not exists (select 1 from control.domain_events d where d.event_id = p.event_id)",
+        ])
+
     passed = sum(1 for _, ok, _ in checks if ok)
     print(f"\nK4: {passed}/{len(checks)} checks passed")
     return 0 if passed == len(checks) else 1
