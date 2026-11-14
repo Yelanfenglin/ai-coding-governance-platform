@@ -241,7 +241,42 @@ DLQ 为 1 分区 / 14 天保留。
    `contracts.validate_envelope`：未知字段、非法 timestamp、类型不符一律判合约错误，
    死信只留元数据。
 
+## K5：运行指标与积压实验
+
+指标是**运维侧**工具（`app/kafka/metrics.py`），不挂公共 API：它要读 `outbox_events`、
+`processed_events` 和死信台账，超出 API 角色的只读范围，因此在容器里以运维账号运行：
+
+```bash
+docker exec governance-kafka-lab-control-api-1 python -m app.kafka.metrics
+docker exec governance-kafka-lab-control-api-1 python -m app.kafka.metrics --no-kafka  # 只读库
+```
+
+输出分四块：
+
+| 块 | 内容 |
+|---|---|
+| `outbox` | 各状态行数、`backlog = pending + processing`、最老未完成记录的年龄（秒） |
+| `consumers[]` | 每组的 `lag` 与 `by_partition`（`log_end − committed`；无位点按 log-start 计）、`processed_events`、`dead_letters` |
+| `dead_letters` | 按组、按 `error_category`（contract/conflict/retry_exhausted）计数 |
+| `reconciliation` | 逐团队对比「有 Outbox 的 domain_events 行数」与两份投影，列出不一致团队 |
+
+lag 用 Broker 的 log-end 与**已提交**位点差值，不用进程拉取位置冒充；lag=0 也可能表示
+消息被隔离进 DLQ，所以同时看 `dead_letters` 与 `reconciliation`。
+
+K5 实测 `scripts/verify_kafka_k5.py` **11/11**（真实 PG + Kafka，25+25 个工单）：
+
+| 场景 | 结果 |
+|---|---|
+| 稳态 | 两组 lag 均 0，投影 25 = 源事件 25，对账无差异 |
+| 停掉统计组后再产生 25 个事件 | 统计组 lag **25**，活动组 lag **0**（互不影响） |
+| 消费者停机期间 | Outbox `backlog=0`（Relay 与消费者解耦） |
+| 重启统计组 | lag 归零，投影 50/50，追平 **0.9s** |
+| 正常负载 | 无死信，对账一致 |
+
+> 负载规模是实验栈可快速复现的 50 个工单；计划里的 1,000 工单 / 50 events/s 需要
+> 独立压测机与更长观察窗口，本轮未做，也不在报告里声称吞吐数字。
+
 ## 下一步
 
-K5：指标与故障矩阵（outbox 年龄、两组 lag、DLQ 进入量、重平衡次数），以及
-「一组停机 → 积压 → 追平」的负载实验。
+K6：运行说明、退出协议（SIGTERM 20s 预算）与 K8s 接口（Relay / 两个消费者各一个
+Deployment，KEDA 按统计组 lag 扩容 1–6 副本）。
