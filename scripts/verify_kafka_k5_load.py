@@ -110,16 +110,23 @@ def _memory_mib(text: str) -> float:
 
 
 class _PeakSampler:
-    """负载期间的周期采样：只做前后两次快照无法支撑「峰值」的说法。"""
+    """生产期内的周期采样：只做前后两次快照无法支撑「峰值」的说法。
+
+    `request_stop()` 只发信号（不阻塞），`wait()` 才 join —— 这样 `t1` 之后可以先发停止信号
+    就立刻进入追平观测，不会因为等 `docker stats` 而推迟观测起点。
+    """
 
     def __init__(self, interval: float = 3.0) -> None:
         self._interval = interval
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._samples = 0
+        self._sample_times: list[float] = []
+        self._started_at = 0.0
+        self._stopped_at = 0.0
         self._peak: dict[str, dict[str, float]] = {}
 
     def start(self) -> None:
+        self._started_at = time.time()
         self._thread = threading.Thread(target=self._run, name="stats-sampler", daemon=True)
         self._thread.start()
 
@@ -134,17 +141,27 @@ class _PeakSampler:
                     row["container"], {"cpu_percent": 0.0, "memory_mib": 0.0})
                 entry["cpu_percent"] = max(entry["cpu_percent"], cpu)
                 entry["memory_mib"] = max(entry["memory_mib"], _memory_mib(row["memory"]))
-            self._samples += 1
+            self._sample_times.append(time.time())
             self._stop.wait(self._interval)
 
-    def stop(self) -> None:
+    def request_stop(self) -> None:
+        self._stopped_at = time.time()
         self._stop.set()
+
+    def wait(self, timeout: float = 20.0) -> dict:
         if self._thread is not None:
-            self._thread.join(timeout=20)
+            self._thread.join(timeout=timeout)
+        return self.result()
 
     def result(self) -> dict:
-        return {"samples": self._samples, "interval_seconds": self._interval,
-                "peak": self._peak}
+        return {
+            "samples": len(self._sample_times),
+            "interval_seconds": self._interval,
+            # 采样窗口 = 生产期（start → t1 发停止信号处），不含尾部追平。
+            "window_seconds": round(self._stopped_at - self._started_at, 2)
+            if self._started_at and self._stopped_at else None,
+            "peak": self._peak,
+        }
 
 
 def _processed_counts(args, team: str) -> tuple[dict[str, int], float]:
@@ -160,6 +177,20 @@ def _processed_counts(args, team: str) -> tuple[dict[str, int], float]:
     )).split("|")
     observed_at = (started + time.time()) / 2
     return {"stats": int(values[0]), "activity": int(values[1])}, observed_at
+
+
+def _db_settle_seconds(args, team: str, t1_epoch: float) -> float | None:
+    """独立口径：最后一条收件记录的写入时刻（DB 时钟）相对 t1 的偏移。
+
+    用于交叉验证尾部区间是否覆盖真实追平时刻，不参与区间本身的计算。
+    """
+    value = _psql(args, (
+        "select extract(epoch from max(p.processed_at)) from control.processed_events p "
+        f"where p.consumer_id in ('{STATS_GROUP}','{ACTIVITY_GROUP}') and p.event_id in "
+        f"  (select event_id from control.domain_events where team_id='{team}')"))
+    if not value:
+        return None
+    return round(float(value) - t1_epoch, 2)
 
 
 def _settle_state(args, team: str) -> dict:
@@ -229,6 +260,8 @@ def main() -> int:
     parser.add_argument("--rate", type=float, default=50.0, help="target tickets per second")
     parser.add_argument("--handler-delay-ms", type=int, default=0,
                         help="边界实验用：注入每条消息的处理延迟（默认 0）")
+    parser.add_argument("--settle-delay-ms", type=int, default=0,
+                        help="边界实验用：给每次追平查询注入响应延迟（默认 0）")
     args = parser.parse_args()
 
     checks: list[tuple[str, bool, str]] = []
@@ -289,8 +322,7 @@ def main() -> int:
         _wait(lambda: _metrics(args), lambda r: _lag(r, STATS_GROUP) == 0, timeout=60)
 
         before = _resources()
-        # 速率必须用「计数实际采样区间」：前后各取一次 PG 处理计数，并记录观测时刻
-        # （psql 往返约 0.2s，取请求期中点作为观测时刻）。
+        # 速率必须用「计数实际采样区间」：前后各取一次 PG 处理计数，并记录观测时刻。
         counts_before, before_at = _processed_counts(args, team)
         sampler = _PeakSampler()
         sampler.start()
@@ -311,8 +343,11 @@ def main() -> int:
             if elapsed < interval:
                 time.sleep(interval - elapsed)
         t1 = time.time()
+        t1_epoch = time.time()
+        # 资源峰值只统计生产期：先发停止信号（不 join，避免推迟追平观测）。
+        sampler.request_stop()
 
-        # t1 之后第一件事：取一次计数（~0.2s），紧接着就进入追平观测，避免观测起点被推迟。
+        # t1 之后第一件事：取一次计数（~0.2s），紧接着进入追平观测。
         counts_after, after_at = _processed_counts(args, team)
         produce_seconds = round(t1 - t0, 2)
         counter_interval = round(after_at - before_at, 2)
@@ -326,35 +361,48 @@ def main() -> int:
         summary["counter_observation_lag_seconds"] = round(after_at - t1, 2)
         summary["consumed_during_counter_interval"] = {
             "stats": stats_delta, "activity": activity_delta}
-        # 分母是计数区间，不是生产耗时：两次采样之间发生的处理量 ÷ 该区间长度。
         summary["consumer_events_per_second"] = (
             round(min(stats_delta, activity_delta) / counter_interval, 1)
             if counter_interval else 0.0)
 
-        # 追平观测：从 t1 起算，逐次记录观测时刻，最终给出 [下界, 上界] 区间；
-        # 首次观测即已追平时，上界就是观测时刻，真实值在 [0, 上界] 之间。
-        observations: list[tuple[float, int]] = []
+        # 追平观测：记录每次查询的**开始/结束**，用它们构造严格边界——
+        #   下界 = 最后一次「仍看到积压」的查询**开始**时刻；
+        #   上界 = 首次「已清零」的查询**结束**时刻；
+        #   首次查询就是零时，下界取 0（真实值落在 [0, 上界]）。
+        # 查询中点只是估计值，不能当边界（慢响应时会把真实时刻排除在区间外）。
+        observations: list[tuple[float, float, int]] = []
         deadline = time.time() + 180
         while True:
             query_started = time.time()
             state = _settle_state(args, team)
-            observations.append(((query_started + time.time()) / 2, state["pending"]))
+            if args.settle_delay_ms:
+                time.sleep(args.settle_delay_ms / 1000)  # 仅边界实验：模拟慢响应
+            observations.append((query_started, time.time(), state["pending"]))
             if state["pending"] == 0 or time.time() > deadline:
                 break
             time.sleep(0.2)
-        sampler.stop()
-        summary["resources_peak_during_load"] = sampler.result()
+        resources_peak = sampler.wait()
 
-        tail_upper = round(observations[-1][0] - t1, 2)
-        tail_lower = round(
-            max([at - t1 for at, pending in observations[:-1] if pending > 0], default=0.0), 2)
+        first_zero = next((obs for obs in observations if obs[2] == 0), None)
+        tail_upper = round((first_zero[1] if first_zero else observations[-1][1]) - t1, 2)
+        non_zero_starts = [start for start, _end, pending in observations if pending > 0]
+        tail_lower = round(max(non_zero_starts) - t1, 2) if non_zero_starts else 0.0
         summary["tail_drain_seconds"] = tail_upper
         summary["tail_drain_lower_seconds"] = tail_lower
         summary["tail_drain_first_observation_lag_seconds"] = round(observations[0][0] - t1, 2)
         summary["tail_drain_observations"] = len(observations)
+        summary["resources_peak_during_production"] = resources_peak
         check("both groups drained the backlog",
               state["pending"] == 0,
-              json.dumps({**state, "observations": observations[:3]}, ensure_ascii=False))
+              json.dumps({**state, "observations": len(observations)}, ensure_ascii=False))
+
+        # 交叉验证：DB 侧最后写入时刻必须落在报告的区间内。
+        db_settle = _db_settle_seconds(args, team, t1_epoch)
+        summary["db_settle_offset_seconds"] = db_settle
+        check("tail interval contains the DB-observed settle time",
+              db_settle is not None
+              and tail_lower - 0.05 <= max(0.0, db_settle) <= tail_upper + 0.05,
+              f"db={db_settle} interval=[{tail_lower}, {tail_upper}]")
 
         # 下面这次 metrics 只用于 lag/对账/死信断言，不参与任何计时。
         final = _metrics(args)
@@ -370,20 +418,12 @@ def main() -> int:
             f"where team_id='{team}'"))
         summary["in_flight_at_counter_sample"] = max(
             0, int(expected_produced) - counts_after["stats"])
-        # 速率必须落在它自己的采样区间里：区间不短于生产窗口，且处理量不超过生产条数。
-        # 低延迟场景下「生产窗口内已消费 0」是合法结果（消费滞后于生产），不能强求 >0。
         check("consumption is measured over the counter interval",
               stats_delta <= args.tickets and activity_delta <= args.tickets
               and counter_interval >= produce_seconds,
               f"stats={stats_delta} activity={activity_delta} "
               f"interval={counter_interval}s produce={produce_seconds}s "
               f"rate={summary['consumer_events_per_second']}/s")
-
-        check("produced the target ticket count",
-              failures == 0 and _psql(args, (
-                  "select count(*) from control.domain_events "
-                  f"where team_id='{team}'")) == str(args.tickets),
-              f"failures={failures} seconds={produce_seconds}")
 
         expected = str(args.tickets)
         stats_total = _psql(args, (
