@@ -1,29 +1,39 @@
-# 嵌入式编程助手
+# 嵌入式编程助手与任务治理平台
 
-**面向 MCU 模块开发和芯片迁移的本地 Agent。**
+**面向 MCU 模块开发和芯片迁移，将后端任务治理与本地 Agent 执行连接起来。**
 
-查规格、定位源码、修改工程、读取检查反馈，交付可审阅、可撤回的改动。
-通过指标、日志与 Trace 追踪任务运行，治理模型与检索故障，并持续优化输入用量。
+团队在管理台创建、审批和派发工单；设备 daemon 在宿主工作区复用 Agent 执行循环，查规格、定位源码、修改工程并运行检查，再回传事件与 Diff。工程工具使用当前用户权限，模型凭据由宿主管理。
 
 ![系统架构](docs/images/architecture.svg)
 
-> 仓库当前主线已扩展为 A0a–A1b 多租户控制面：登录/RBAC、项目/工单、派工/WSS、daemon 执行、事件时间线、Diff 工件、审批、自动化规则与 Git webhook。下方「运行观测与优化」保留的是早期本地单用户工作台说明。
+## 当前能力
 
-## 当前主线快速验证
+| 模块 | 已实现的行为 |
+|---|---|
+| 团队与权限 | 会话登录、CSRF、团队 RBAC；核心业务表使用 PostgreSQL FORCE RLS，其余团队数据显式过滤 |
+| 工单与派工 | 项目、会话、加密 Prompt、审批门禁、attempt/epoch、设备签名握手、工作区互斥与租约 |
+| 执行与交付 | daemon 复用 `cli.run_once`；本地 journal/outbox、事件幂等、SSE 时间线、Diff 工件与保留期清理 |
+| 知识检索 | API key 绑定团队、文档范围过滤、型号/版本检索、原文展开、可选重排；模型网关支持 token 配额与调用记录 |
+| Git 自动化 | GitHub/Gitea PR webhook 验签、delivery 去重、规则匹配，生成待审批工单 |
 
-```bash
-cp .env.example .env
-cp apps/rag-api/.env.example apps/rag-api/.env
-# 按 .env.example 设置 POSTGRES_PASSWORD、CONTROL_PROMPT_KEY 等必填项
-docker network create rag-milvus-net
-docker compose up -d --build
-python scripts/verify_all.py
-python scripts/verify_all.py --with-e2e
+[系统架构与任务时序](docs/architecture.md) · [Control API](apps/control-api/README.md) · [RAG API](apps/rag-api/README.md)
+
+## 运行与验证
+
+按[运行指南](docs/development.md)配置 Python 虚拟环境、模型与知识库，再启动后端、管理台和设备 daemon。管理台入口为 `/control/login`，原本地工作台保留在 `/`。
+
+```powershell
+$env:PYTHONNOUSERSITE='1'
+& apps/rag-api/.venv/Scripts/python.exe scripts/verify_all.py
+& apps/rag-api/.venv/Scripts/python.exe scripts/verify_all.py --with-e2e
 ```
 
-首次迁移后，派工门禁需要外部注入 `CONTROL_EXPECTED_INCARNATION`（取 `control.cluster_meta.incarnation_id`）；留空时系统会 fail-closed，不派工。会话登录后，所有非 GET 请求必须把登录响应中的 `csrf_token` 放入 `X-CSRF-Token`。
+基础检查包含三端 pytest、Ruff、协议/Compose 与 SQL 守卫；`--with-e2e` 追加真实服务验证脚本。脚本执行会创建临时测试数据并操作派工门禁，应使用独立验证环境。宿主 C 行为测试需要可用的 GCC，检索评测需要对应语料和索引。
 
-设备 daemon 的常驻入口为 `python -m app.daemon`（或安装包后的 `agent-daemon`），需要 `AGENT_DAEMON_WS_URL`、`AGENT_DAEMON_DEVICE_ID`、`AGENT_DAEMON_JOURNAL_DIR`、设备私钥与 `AGENT_DAEMON_WORKSPACE`。详见 `apps/agent-runtime/app/daemon/config.py`。
+## 部署说明
+
+- 租约、过期 offer 和工件的自动清理由对应 Worker 执行；只启动 API 不会启动这些后台任务。
+- RAG 的团队身份由其 API key 确定，设备端需要配置对应团队 key；控制面的登录会话不会自动成为 RAG 凭据。Redis 不可用时配额退回单进程计数。
 
 ## 运行观测与优化
 
@@ -76,8 +86,8 @@ python scripts/verify_all.py --with-e2e
 
 [看系统原理](docs/architecture.md) · [安装与验证](docs/development.md) · [运行观测与排障](docs/observability.md)
 
-完成环境与知识库配置后，在仓库根目录运行 `npm run dev`，打开 `http://127.0.0.1:5174`。
+源码入口：`apps/control-api/` 为控制面，`apps/agent-runtime/` 为执行端，`apps/rag-api/` 为知识服务，`apps/web-next/` 为前端。
 
 **技术栈**：Python / FastAPI · Vue / TypeScript · PostgreSQL / Milvus · Tree-sitter · OpenTelemetry
 
-本地单用户工作台，工程工具沿用当前用户权限。[MIT License](LICENSE)
+源码与示例配置公开；原始规格书、凭据、会话、运行记录和验收产物不随仓库发布。[MIT License](LICENSE)

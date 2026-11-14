@@ -2,7 +2,70 @@
 
 [首页](../README.md) · [原理](architecture.md) · [监控](observability.md)
 
-## 启动顺序
+## 后端控制面与管理台
+
+下方命令面向 Windows / PowerShell。需要 Docker、Python 3.12+、Node.js 22+；宿主 C 检查另需可用的 GCC。
+
+### 首次配置
+
+```powershell
+$env:PYTHONNOUSERSITE='1'
+npm install
+py -3.12 -m venv apps/agent-runtime/.venv
+& apps/agent-runtime/.venv/Scripts/python.exe -m pip install -e "./apps/agent-runtime[web,dev,evaluation]"
+py -3.12 -m venv apps/rag-api/.venv
+& apps/rag-api/.venv/Scripts/python.exe -m pip install -e "./apps/rag-api[dev]" -e "./apps/control-api[dev]"
+Copy-Item .env.example .env
+Copy-Item apps/rag-api/.env.example apps/rag-api/.env
+```
+
+编辑根 `.env` 中的数据库密码、Prompt 加密密钥和 RAG key，并按 RAG 配置填写检索供应商。当前统一验证脚本使用 RAG 虚拟环境运行 Control API 测试；两个模块通过独立工作目录解析各自的 `app` 包。
+
+### 启动服务
+
+```powershell
+# 先启动规格检索使用的 Milvus；该 compose 同时创建 rag-milvus-net。
+docker compose -f apps/rag-api/infra/milvus/compose.yaml up -d
+docker compose up -d --build postgres redis rag-api control-api reconcile-worker artifact-retention
+
+# 另开终端启动前端。
+npm run dev -w @platform/web-next
+```
+
+Vue 入口为 `http://127.0.0.1:5174/control/login`；Vite 将 `/api/control` 转发到 `127.0.0.1:8090`，保留 Cookie 与 SSE。同源访问的原本地 Agent 工作台位于 `/`，其启动方式见下节。
+
+首次迁移后，读取 `control.cluster_meta.incarnation_id`，将它配置为库外的 `CONTROL_EXPECTED_INCARNATION`，重新创建 Control API 容器，再按部署流程开启 `dispatch_enabled`。PITR 恢复后需人工确认新实例身份，不能把恢复出的值自动当成库外期望值。就绪检查可通过并不代表派工门禁已开启。
+
+当前没有自助注册与初始化管理员向导；首次组织、团队和用户需由部署者初始化。验证脚本会创建并清理自己的 fixture，不提供长期演示账号。设备通过管理员生成的一次性配对码登记，再创建工作区绑定。
+
+### 启动设备执行端
+
+在 `apps/agent-runtime` 的虚拟环境中运行 `python -m app.daemon`。按 [config.py](../apps/agent-runtime/app/daemon/config.py) 配置以下变量：
+
+| 变量 | 用途 |
+|---|---|
+| `AGENT_DAEMON_WS_URL` | 本地示例 `ws://127.0.0.1:8090/ws/devices`；通过 TLS 代理部署时使用 `wss://` |
+| `AGENT_DAEMON_DEVICE_ID` | 配对得到的设备 ID |
+| `CONTROL_DEVICE_KEY_PATH` / `AGENT_DAEMON_KEY_PATH` | 本机私钥文件；也可通过 `AGENT_DAEMON_PRIVATE_KEY` 注入 |
+| `AGENT_DAEMON_WORKSPACE` | 已绑定的宿主工程目录 |
+| `AGENT_DAEMON_JOURNAL_DIR` | 工程外的本地状态目录 |
+| `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL` | 模型端点、凭据与模型；默认模型 `deepseek-flash` |
+| `RAG_API_URL` / `RAG_API_KEY` | 规格服务地址与对应团队的 key |
+
+daemon 直接读取进程环境，不会自动载入 `.env` 文件。私钥、模型凭据和 journal 目录均不提交仓库。
+
+### 统一检查
+
+```powershell
+$env:PYTHONNOUSERSITE='1'
+& apps/rag-api/.venv/Scripts/python.exe scripts/verify_all.py
+& apps/rag-api/.venv/Scripts/python.exe scripts/verify_all.py --with-e2e
+npm run build
+```
+
+真实服务验证脚本通过 Docker 操作测试数据、调用后台对账，并可能开关派工门禁，使用独立验证栈。`verify_recovery.py` 覆盖取消命令重连送达、过期 offer 回收、执行后断线的终态补发。GCC 可执行文件存在仍可能缺少运行依赖，宿主编译失败时应先验证最小 C 程序。
+
+## 本地工作台启动顺序
 
 **准备环境 → 配置模型和知识库 → 启动 RAG → 启动工作台**
 

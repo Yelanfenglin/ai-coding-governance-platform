@@ -1,0 +1,274 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "嵌入式编程助手 · 控制面与本地执行",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "viewBox": [
+      1340,
+      820
+    ]
+  },
+  "components": [
+    {
+      "id": "team-console",
+      "type": "frontend",
+      "label": "Vue 管理台",
+      "sublabel": "登录 · 项目 · 工单 · Diff",
+      "pos": [
+        40,
+        120
+      ],
+      "size": [
+        225,
+        90
+      ]
+    },
+    {
+      "id": "repository-events",
+      "type": "external",
+      "label": "GitHub / Gitea",
+      "sublabel": "PR 事件 · HMAC · delivery 去重",
+      "pos": [
+        40,
+        410
+      ],
+      "size": [
+        225,
+        90
+      ]
+    },
+    {
+      "id": "ticket-control",
+      "type": "backend",
+      "label": "Control API",
+      "sublabel": "权限 · 审批 · 派工 · 事件 · 工件",
+      "pos": [
+        375,
+        120
+      ],
+      "size": [
+        225,
+        90
+      ]
+    },
+    {
+      "id": "control-records",
+      "type": "database",
+      "label": "PostgreSQL · control",
+      "sublabel": "工单 · attempt · 命令 · 租约 · 游标",
+      "pos": [
+        375,
+        410
+      ],
+      "size": [
+        225,
+        90
+      ]
+    },
+    {
+      "id": "maintenance-jobs",
+      "type": "backend",
+      "label": "对账与保留期 Worker",
+      "sublabel": "过期租约 / offer · 到期工件清理",
+      "pos": [
+        375,
+        690
+      ],
+      "size": [
+        225,
+        90
+      ]
+    },
+    {
+      "id": "workspace-daemon",
+      "type": "backend",
+      "label": "设备 Daemon",
+      "sublabel": "设备签名 · 工作区身份 · 本地 outbox",
+      "pos": [
+        710,
+        120
+      ],
+      "size": [
+        225,
+        90
+      ]
+    },
+    {
+      "id": "coding-runtime",
+      "type": "backend",
+      "label": "Agent Runtime",
+      "sublabel": "现有循环 · 本地工具 · 检查与交付",
+      "pos": [
+        710,
+        410
+      ],
+      "size": [
+        225,
+        90
+      ]
+    },
+    {
+      "id": "model-endpoint",
+      "type": "external",
+      "label": "模型服务",
+      "sublabel": "宿主配置凭据与模型",
+      "pos": [
+        1045,
+        410
+      ],
+      "size": [
+        225,
+        90
+      ]
+    },
+    {
+      "id": "spec-retrieval",
+      "type": "backend",
+      "label": "RAG API",
+      "sublabel": "团队 key · 文档范围 · 检索与引用",
+      "pos": [
+        710,
+        690
+      ],
+      "size": [
+        225,
+        90
+      ]
+    },
+    {
+      "id": "retrieval-stores",
+      "type": "database",
+      "label": "RAG 数据层",
+      "sublabel": "PostgreSQL / Milvus · Redis 配额",
+      "pos": [
+        1045,
+        690
+      ],
+      "size": [
+        225,
+        90
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "控制面服务",
+      "wraps": [
+        "ticket-control",
+        "control-records",
+        "maintenance-jobs"
+      ],
+      "pad": 32
+    },
+    {
+      "kind": "security-group",
+      "label": "宿主工作区 · 当前用户权限",
+      "wraps": [
+        "workspace-daemon",
+        "coding-runtime"
+      ],
+      "pad": 32
+    }
+  ],
+  "connections": [
+    {
+      "id": "console-http-events",
+      "from": "team-console",
+      "to": "ticket-control",
+      "label": "HTTP / SSE",
+      "variant": "emphasis"
+    },
+    {
+      "id": "webhook-entry",
+      "from": "repository-events",
+      "to": "ticket-control",
+      "label": "PR Webhook",
+      "variant": "dashed"
+    },
+    {
+      "id": "control-state-sql",
+      "from": "ticket-control",
+      "to": "control-records",
+      "label": "事务 / 团队作用域",
+      "labelAt": [
+        487.5,
+        310
+      ]
+    },
+    {
+      "id": "expired-work-reconcile",
+      "from": "maintenance-jobs",
+      "to": "control-records",
+      "label": "扫描 / 状态收口"
+    },
+    {
+      "id": "device-command-channel",
+      "from": "ticket-control",
+      "to": "workspace-daemon",
+      "label": "WebSocket / PoP",
+      "variant": "emphasis"
+    },
+    {
+      "id": "reuse-runtime-entry",
+      "from": "workspace-daemon",
+      "to": "coding-runtime",
+      "label": "复用 run_once",
+      "variant": "emphasis",
+      "labelAt": [
+        822.5,
+        310
+      ]
+    },
+    {
+      "id": "model-tool-calls",
+      "from": "coding-runtime",
+      "to": "model-endpoint",
+      "label": "模型 API"
+    },
+    {
+      "id": "spec-evidence-http",
+      "from": "coding-runtime",
+      "to": "spec-retrieval",
+      "label": "检索工具 / HTTP",
+      "labelAt": [
+        822.5,
+        595
+      ]
+    },
+    {
+      "id": "scoped-retrieval-data",
+      "from": "spec-retrieval",
+      "to": "retrieval-stores",
+      "label": "范围 / 向量 / 配额"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "控制面",
+      "items": [
+        "业务状态落 PostgreSQL，Diff 内容落工件卷",
+        "审批通过后才允许派工；SSE 按游标回放"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "本地执行",
+      "items": [
+        "工程、执行状态与模型凭据由宿主管理",
+        "daemon 复用 Agent 循环，事件与终态通过 outbox 补发"
+      ]
+    },
+    {
+      "dot": "violet",
+      "title": "知识服务",
+      "items": [
+        "团队 key 绑定检索范围",
+        "元数据、向量与配额分别存储"
+      ]
+    }
+  ]
+}
