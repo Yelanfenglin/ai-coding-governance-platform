@@ -1,0 +1,123 @@
+# Kafka 实验栈（K0）：独立 project / 网络 / 卷 / 端口，不碰演示集群。
+#
+# 固定版本：
+#   apache/kafka:4.4.0  @ sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+#   postgres:17-alpine
+#
+# 启动：
+#   docker compose -p governance-kafka-lab -f infra/kafka/compose.yaml up -d
+# 停止并清空实验卷（仅本 project）：
+#   docker compose -p governance-kafka-lab -f infra/kafka/compose.yaml down -v
+name: governance-kafka-lab
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: rag
+      POSTGRES_PASSWORD: kafka-lab-pg
+      POSTGRES_DB: kafka_lab
+    volumes:
+      - kafka-pg-data:/var/lib/postgresql/data
+    networks: [kafka-lab]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rag -d kafka_lab"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # 一次性迁移：0001 执行 schema-a0a.sql（建 schema/角色），0002+ 走增量。
+  migrate:
+    image: embedded-ai-coding-control-api:latest
+    build: ../../apps/control-api
+    environment:
+      CONTROL_DATABASE_URL: postgresql+psycopg://rag:kafka-lab-pg@postgres:5432/kafka_lab
+      CONTROL_SCHEMA_SQL: /srv/infra/control/schema-a0a.sql
+    volumes:
+      - ../../infra/control:/srv/infra/control:ro
+    command: ["alembic", "upgrade", "head"]
+    networks: [kafka-lab]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  kafka:
+    image: apache/kafka:4.4.0
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      # 容器内 PLAINTEXT:9092；宿主 EXTERNAL:19092；controller 9093 不对外。
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:19092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://127.0.0.1:19092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # Topic 由初始化脚本显式创建，禁止自动建 Topic。
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_NUM_PARTITIONS: 1
+    volumes:
+      - kafka-broker-data:/var/lib/kafka/data
+    ports:
+      - "127.0.0.1:19092:19092"
+    networks: [kafka-lab]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --list >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 24
+      start_period: 20s
+
+  # 显式建 Topic：6 分区主 Topic + 两组 DLQ/replay。
+  topic-init:
+    image: apache/kafka:4.4.0
+    entrypoint: ["/bin/bash", "/topics.sh"]
+    volumes:
+      - ./topics.sh:/topics.sh:ro
+    networks: [kafka-lab]
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  control-api:
+    image: embedded-ai-coding-control-api:latest
+    build: ../../apps/control-api
+    environment:
+      CONTROL_DATABASE_URL: postgresql+psycopg://rag:kafka-lab-pg@postgres:5432/kafka_lab
+      CONTROL_APP_DATABASE_URL: postgresql+psycopg://control_api_app:control-local-dev@postgres:5432/kafka_lab
+      # 仅实验栈使用；生产由密钥管理注入。
+      CONTROL_PROMPT_KEY: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+      CONTROL_HOST: 0.0.0.0
+      CONTROL_PORT: "8090"
+      # 隔离实验栈显式豁免占位密钥/口令检查；生产默认 false。
+      CONTROL_ALLOW_INSECURE_DEFAULTS: "true"
+      KAFKA_EVENTS_ENABLED: "false"
+    ports:
+      - "127.0.0.1:18090:8090"
+    networks: [kafka-lab]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,sys,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:8090/health/ready',timeout=3)); sys.exit(0 if d.get('ready') else 1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+networks:
+  kafka-lab:
+    name: governance-kafka-lab-net
+
+volumes:
+  kafka-pg-data:
+    name: governance-kafka-lab-pg-data
+  kafka-broker-data:
+    name: governance-kafka-lab-broker-data

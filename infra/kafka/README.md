@@ -1,0 +1,88 @@
+# Kafka 实验栈（K0）
+
+独立 Kafka/PG/API 实验环境，用于事务 Outbox → Kafka → 两个消费组的演进。
+**不共享**演示栈的网络、卷、端口。
+
+## 固定版本（K0 §3.1-1）
+
+| 组件 | 版本 | 备注 |
+|---|---|---|
+| Broker | `apache/kafka:4.4.0` | digest `sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f` |
+| PG | `postgres:17-alpine` | 独立容器/卷/账号 |
+| 客户端 | `aiokafka==0.12.0` | 见 `requirements.txt`；实测 Python 3.12.4 |
+
+## 启动 / 停止
+
+```bash
+# 启动（独立 project）
+docker compose -p governance-kafka-lab -f infra/kafka/compose.yaml up -d
+
+# 查看
+docker compose -p governance-kafka-lab -f infra/kafka/compose.yaml ps
+curl -s http://127.0.0.1:18090/health/ready
+
+# 停止并删除实验卷（仅本 project；演示栈不受影响）
+docker compose -p governance-kafka-lab -f infra/kafka/compose.yaml down -v
+```
+
+端口：API `127.0.0.1:18090`，Kafka 宿主 `127.0.0.1:19092`；PG 不暴露宿主端口。
+
+## Listener（K0 §3.1-2）
+
+| 客户端位置 | bootstrap | 说明 |
+|---|---|---|
+| 容器内 | `kafka:9092` | `PLAINTEXT` |
+| 宿主机 | `127.0.0.1:19092` | `EXTERNAL`，advertised 为 `127.0.0.1:19092` |
+
+注意：**容器客户端不要用 `127.0.0.1:19092`**——advertised 地址会指回客户端自身。
+
+## Topic（`topics.sh`）
+
+| Topic | 分区 | 保留 |
+|---|---:|---:|
+| `lab.ticket-events.v1` | 6 | 7 天 |
+| `lab.ticket-events.stats.dlq.v1` | 1 | 14 天 |
+| `lab.ticket-events.activity.dlq.v1` | 1 | 14 天 |
+| `lab.ticket-events.stats.replay.v1` | 1 | 7 天 |
+| `lab.ticket-events.activity.replay.v1` | 1 | 7 天 |
+
+`KAFKA_AUTO_CREATE_TOPICS_ENABLE=false`，Topic 由 `topic-init` 一次性创建。
+
+## K0 前置检查结果（2026-11-14 实测）
+
+1. 镜像 tag + digest 固定 ✅（见上表）。
+2. 容器 `PLAINTEXT` 与宿主 `EXTERNAL` 均真实 produce/consume ✅
+   （容器 console 1 条；宿主 aiokafka 12/12）。
+3. `aiokafka==0.12.0` 连接/发布/消费/重平衡冒烟 ✅；
+   **`auto_offset_reset='none'` 新组首次 poll 抛出 `NoOffsetForPartitionError`**
+   （注意：不是部分文档写的 `NoOffsetError`，K3 的初始化逻辑按此异常处理）。
+4. `down -v` 后重建：Topic 由 `topic-init` 重建、consumer group 清空、
+   PG 迁移回到 `0010_platform_admin` / `control` 29 表 / `cluster_meta` 1 行 ✅。
+5. 隔离：网络 `governance-kafka-lab-net`、卷 `governance-kafka-lab-{pg-data,broker-data}`、
+   端口 18090/19092；与演示栈（`embedded-*`, 8090）无重叠 ✅。
+   实测量级：Kafka ≈ 369 MiB、API ≈ 66 MiB、PG ≈ 40 MiB（空载）。
+
+## 冒烟脚本
+
+```bash
+# 需要 aiokafka==0.12.0（可用独立 venv，避免污染应用 venv）
+python scripts/verify_kafka_k0.py --bootstrap 127.0.0.1:19092
+```
+
+覆盖：宿主 EXTERNAL 生产/消费、分区分布、`auto_offset_reset='none'` 行为、
+两消费者重平衡（分区不重叠且覆盖全部 6 分区、双方均有消费）。
+
+## 实现备注（踩过的坑）
+
+- `apache/kafka` 镜像的 CLI 在 `/opt/kafka/bin/`，**不在 PATH**；healthcheck 与
+  `topics.sh` 都用绝对路径，healthcheck 用 `127.0.0.1:9092`。
+- 实验栈 API 使用占位密钥/口令，需显式 `CONTROL_ALLOW_INSECURE_DEFAULTS=true`
+  （仅隔离实验栈；演示/生产默认 false）。
+- Windows + Git Bash 调 `docker exec ... /opt/...` 会被 MSYS 改写为宿主路径，
+  需 `export MSYS_NO_PATHCONV=1`。
+- 单节点 KRaft、`replication.factor=1`；`acks=all` 在本栈不代表跨节点容灾。
+
+## 下一步
+
+K1：在 `append_ticket_event` 附近同事务写 `domain_events + outbox_events`，
+`KAFKA_EVENTS_ENABLED` 默认 false；本实验栈届时需 `--build` 重建 control-api 镜像。
