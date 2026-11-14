@@ -119,6 +119,17 @@ class Journal:
         _atomic_write(path, event)
         return path
 
+    def outbox_assignments(self) -> list[str]:
+        """所有仍有未 ack 事件的 assignment id（**含已 finished/failed 的终态**）。
+
+        `pending()` 只返回活跃任务；执行结束后 journal 已收敛到 finished/failed，
+        若重连只遍历活跃任务，就会漏发终态任务尚未确认的事件。交付确认与执行
+        状态解耦：只要 outbox 还有文件，就属于未确认交付范围。
+        """
+        if not self.outbox_dir.exists():
+            return []
+        return sorted(path.name for path in self.outbox_dir.iterdir() if path.is_dir())
+
     def pending_events(self, assignment_id: str) -> list[dict[str, Any]]:
         folder = self.outbox_dir / assignment_id
         if not folder.exists():

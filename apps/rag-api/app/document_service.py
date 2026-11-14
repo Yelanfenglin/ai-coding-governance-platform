@@ -198,7 +198,8 @@ class DocumentService:
         try:
             async with self._repo_scope(write=True) as repo:
                 existing = await repo.find_identical(
-                    command.product, command.version, command.sha256
+                    command.product, command.version, command.sha256,
+                    team_id=getattr(command, "team_id", "legacy"),
                 )
                 if existing is None:
                     candidate = await repo.create_candidate(
@@ -243,7 +244,8 @@ class DocumentService:
         try:
             async with self._repo_scope() as repo:
                 return await repo.find_identical(
-                    command.product, command.version, command.sha256
+                    command.product, command.version, command.sha256,
+                    team_id=getattr(command, "team_id", "legacy"),
                 )
         except Exception as exc:
             raise DocumentServiceUnavailableError("document registration failed") from exc

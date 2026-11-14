@@ -269,6 +269,13 @@ async def retry_ticket(
             status_code=http_status,
             detail={"code": "retry_blocked", "reason": result.get("detail")},
         )
+    # 与首次派工共用投递：在线设备立即收到 offer；离线由 hello 重连补偿兜底。
+    offer = next(
+        (o for o in await pending_offers(session, device_id=result["device_id"])
+         if o["assignment_id"] == result["assignment_id"]),
+        None,
+    )
+    result["delivered"] = bool(offer) and await registry.send(str(result["device_id"]), offer)
     return result
 
 

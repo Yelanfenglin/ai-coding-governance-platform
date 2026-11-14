@@ -180,6 +180,25 @@ async def test_flush_outbox_resends_and_clears(tmp_path: Path) -> None:
     assert client.journal.pending_events("a-1") == []
 
 
+async def test_flush_outbox_resends_events_for_terminal_assignment(tmp_path: Path) -> None:
+    """P1-4 回归：执行结束后 journal 已 finished，未 ack 的事件仍须补发。"""
+    client, ws = _client(tmp_path)
+    client.journal.record_offer({"assignment_id": "a-1", "lease_epoch": 3})
+    client.journal.mark("a-1", "finished", exit_code=0)  # 已终态，不再属于 pending()
+    client.journal.enqueue_event("a-1", {"event_id": "e1", "sequence": 1, "type": "x"})
+    assert client.journal.pending() == []  # 确认状态已收敛
+    assert client.journal.outbox_assignments() == ["a-1"]
+
+    async def fake_request(_ws, payload, _key):
+        ws.sent.append(payload)
+        return {"type": "ack_ack", "assignment_id": "a-1", "ticket_sequences": [1]}
+
+    client._request = fake_request  # type: ignore[method-assign]
+    await client._flush_outbox(ws)
+    assert any(p.get("type") == "ack" for p in ws.sent), ws.sent
+    assert client.journal.pending_events("a-1") == []
+
+
 async def test_negative_artifact_upload_failure_forces_failed_final(tmp_path: Path) -> None:
     """复现项 5：diff 上传失败不得继续发 `succeeded=true` 的 final。"""
     client, ws = _client(tmp_path)
@@ -511,3 +530,40 @@ async def test_cancel_outbox_is_acked_and_cleared(tmp_path: Path) -> None:
     assert [p["type"] for p in sent] == ["cancel_ack"]
     assert client.journal.pending_controls() == []
     assert client.journal.load("a-1")["state"] == "cancelled"
+
+
+async def test_final_persisted_before_delivery_on_disconnect(tmp_path: Path) -> None:
+    """P1 补：执行结束即落盘终态；上传期间断线也保留 final，重连可补发。"""
+    client, ws = _client(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    client.journal = Journal(tmp_path / "journal")
+    client.config = replace(client.config, workspace=workspace)
+
+    async def runner(_args, *, event_sink=None, **_kwargs):
+        (workspace / "new.py").write_text("print('x')\n", encoding="utf-8")
+        event_sink({"step": 1})
+        return 0
+
+    async def fake_request(_ws, payload, _key):
+        ws.sent.append(payload)
+        if payload["type"] == "claim":
+            return {"type": "claim_ack", "assignment_id": "a-1", "already": False}
+        return {"type": "error", "code": 4408, "detail": "no response"}
+
+    async def closed(*_args, **_kwargs):
+        raise ConnectionError("connection closed during upload")
+
+    client._runner = runner
+    client._request = fake_request  # type: ignore[method-assign]
+    client._upload_diff = closed  # type: ignore[method-assign]
+
+    with pytest.raises(ConnectionError):
+        await client._handle_offer(ws, _offer(client))
+
+    # 执行已结束，但 final 必须在断线前落盘，重连才能补发、服务端不会停在 CLAIMED。
+    assert client.journal.load("a-1")["state"] == "finished"
+    finals = [
+        frame for _aid, kind, frame in client.journal.pending_controls() if kind == "final"
+    ]
+    assert len(finals) == 1 and finals[0]["succeeded"] is False

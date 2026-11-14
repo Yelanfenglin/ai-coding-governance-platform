@@ -85,9 +85,11 @@ class RagRepository:
         self.session = session
 
     async def find_identical(
-        self, product: str, version: str, file_sha256: str
+        self, product: str, version: str, file_sha256: str, team_id: str = "legacy"
     ) -> Document | None:
+        # 去重必须限定租户：不同团队可上传同名同版本同文件，不能互相命中。
         statement = select(Document).where(
+            Document.team_id == team_id,
             Document.product == product,
             Document.version == version,
             Document.file_sha256 == file_sha256,
@@ -204,7 +206,7 @@ class RagRepository:
             raise CandidateActivationError("expected_vector_count must not be negative")
 
         candidate = await self.get_document(document_id, for_update=True)
-        advisory_key = self._product_advisory_key(candidate.product)
+        advisory_key = self._product_advisory_key(candidate.product, candidate.team_id)
         await self.session.execute(select(func.pg_advisory_xact_lock(advisory_key)))
 
         await self.session.refresh(candidate, attribute_names=["status", "current"])
@@ -224,6 +226,8 @@ class RagRepository:
         superseded_result = await self.session.execute(
             update(Document)
             .where(
+                # 版本晋升只在同一租户内生效：不能把别的团队的当前文档标 superseded。
+                Document.team_id == candidate.team_id,
                 Document.product == candidate.product,
                 Document.current.is_(True),
                 Document.id != candidate.id,
@@ -355,6 +359,9 @@ class RagRepository:
             raise DocumentNotFoundError(f"document {document_id} was not found")
 
     @staticmethod
-    def _product_advisory_key(product: str) -> int:
-        digest = hashlib.blake2b(product.encode("utf-8"), digest_size=8).digest()
+    def _product_advisory_key(product: str, team_id: str = "legacy") -> int:
+        # 锁按 (team, product) 定作用域：跨团队同型号互不阻塞。
+        digest = hashlib.blake2b(
+            f"{team_id}\x00{product}".encode(), digest_size=8
+        ).digest()
         return int.from_bytes(digest, byteorder="big", signed=True)

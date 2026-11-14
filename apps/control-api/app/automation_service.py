@@ -135,7 +135,8 @@ async def create_automation_ticket(
 ) -> dict[str, Any]:
     """按规则 action 渲染 prompt 并建票；默认要求审批（待确认）。
 
-    幂等：同 (team, owner, idempotency_key) 已存在则直接返回既有工单。
+    幂等：同 (team, owner, idempotency_key) 已存在则直接返回既有工单；
+    键包含 source/repo/external_id/rule_id，避免跨仓库或跨规则被误合并。
     """
     action = rule.get("action") or {}
     template = action.get("prompt_template") or "Automation trigger: {{title}}"
@@ -143,8 +144,11 @@ async def create_automation_ticket(
     prompt_class = action.get("prompt_class", "internal")
     requires_approval = action.get("requires_approval", True)
     policy_version = action.get("policy_version", "automation")
+    # 幂等范围必须包含 repo 与规则身份：仅 `pr-1` 会让不同仓库的同号 PR、
+    # 或同一事件命中的多条规则被错误合并成同一张工单。
     idempotency_key = (
-        f"auto:{team_id}:{event.get('source')}:{event.get('external_id')}"
+        f"auto:{team_id}:{event.get('source')}:{event.get('repo') or '-'}:"
+        f"{event.get('external_id')}:{rule.get('id')}"
     )
 
     existing = (

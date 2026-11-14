@@ -156,3 +156,89 @@ def test_empty_file_deletion_emits_explicit_patch() -> None:
     assert text
     assert "pkg/__init__.py" in text
     assert "empty file deleted" in text
+
+def test_snapshot_excludes_env_and_secret_files(tmp_path: Path) -> None:
+    (tmp_path / "app.py").write_text("print(1)\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("API_KEY=old-secret\n", encoding="utf-8")
+    (tmp_path / ".env.production").write_text("API_KEY=prod\n", encoding="utf-8")
+    (tmp_path / "server.pem").write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
+    (tmp_path / "debug.log").write_text("noise\n", encoding="utf-8")
+    snap = snapshot(tmp_path)
+    # 只保留普通源码；凭据/密钥/日志都不进 Diff。
+    assert list(snap) == ["app.py"]
+    assert "app.py" in snap
+    assert any("sensitive" in note for note in snap.notes)
+
+
+def test_snapshot_respects_gitignore(tmp_path: Path) -> None:
+    (tmp_path / ".gitignore").write_text("dist/\n*.secret\nscratch.py\n", encoding="utf-8")
+    (tmp_path / "main.py").write_text("print(1)\n", encoding="utf-8")
+    (tmp_path / "scratch.py").write_text("temp\n", encoding="utf-8")
+    (tmp_path / "token.secret").write_text("x\n", encoding="utf-8")
+    (tmp_path / "dist").mkdir()
+    (tmp_path / "dist" / "bundle.js").write_text("built\n", encoding="utf-8")
+    snap = snapshot(tmp_path)
+    assert "main.py" in snap
+    assert "scratch.py" not in snap
+    assert "token.secret" not in snap
+    assert "dist/bundle.js" not in snap
+
+
+def test_snapshot_respects_nested_gitignore(tmp_path: Path) -> None:
+    """P1 补：嵌套 `service/.gitignore` 的规则也要生效。"""
+    (tmp_path / "app.py").write_text("print(1)\n", encoding="utf-8")
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / ".gitignore").write_text("credentials.json\n", encoding="utf-8")
+    (service / "credentials.json").write_text('{"token": "old"}\n', encoding="utf-8")
+    (service / "main.py").write_text("print(2)\n", encoding="utf-8")
+    snap = snapshot(tmp_path)
+    assert "app.py" in snap
+    assert "service/main.py" in snap
+    assert "service/credentials.json" not in snap
+
+
+def test_snapshot_respects_double_star_zero_directories(tmp_path: Path) -> None:
+    """P2 补：`**/glob` 必须匹配当前目录（零层）文件。"""
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / ".gitignore").write_text("**/glob-local.json\n", encoding="utf-8")
+    (service / "glob-local.json").write_text('{"token": "old"}\n', encoding="utf-8")
+    (service / "keep.py").write_text("x\n", encoding="utf-8")
+    snap = snapshot(tmp_path)
+    assert "service/keep.py" in snap
+    assert "service/glob-local.json" not in snap
+
+
+@pytest.mark.parametrize("ignore_dir", ["", "service"])
+def test_snapshot_excludes_descendants_of_ignored_directory_glob(
+    tmp_path: Path, ignore_dir: str
+) -> None:
+    workspace = tmp_path / ignore_dir
+    workspace.mkdir(exist_ok=True)
+    (workspace / ".gitignore").write_text("private/*/\n", encoding="utf-8")
+    ignored = workspace / "private" / "dev" / "nested"
+    ignored.mkdir(parents=True)
+    config = ignored.parent / "local-config.json"
+    nested = ignored / "options.json"
+    keep = workspace / "private" / "keep.json"
+    config.write_text('{"token":"fake_old"}\n', encoding="utf-8")
+    nested.write_text('{"token":"fake_nested_old"}\n', encoding="utf-8")
+    keep.write_text('{"value":"old"}\n', encoding="utf-8")
+    before = snapshot(tmp_path)
+
+    config.write_text('{"token":"fake_new"}\n', encoding="utf-8")
+    nested.write_text('{"token":"fake_nested_new"}\n', encoding="utf-8")
+    keep.write_text('{"value":"new"}\n', encoding="utf-8")
+    after = snapshot(tmp_path)
+
+    for path in (config, nested):
+        relative = path.relative_to(tmp_path).as_posix()
+        assert relative not in before
+        assert relative not in after
+    keep_relative = keep.relative_to(tmp_path).as_posix()
+    assert keep_relative in before and keep_relative in after
+    diff = collect_diff(before, after)
+    assert "fake_" not in diff
+    assert f"b/{keep_relative}" in diff
+    assert '+{"value":"new"}' in diff

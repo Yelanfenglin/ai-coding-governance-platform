@@ -31,9 +31,11 @@ ORG_SLUG = "a1b-org"
 TEAM_SLUG = "a1b-team"
 
 
-def psql(args, sql: str) -> subprocess.CompletedProcess:
+def psql(args, sql: str, *, at: bool = False) -> subprocess.CompletedProcess:
     cmd = ["docker", "exec", "-i", args.pg_container, "psql", "-U", args.db_user,
            "-d", args.db, "-v", "ON_ERROR_STOP=1"]
+    if at:
+        cmd.append("-At")
     return subprocess.run(cmd, input=sql, capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=120)
 
@@ -285,6 +287,39 @@ insert into control.projects (id, team_id, owner_id, slug, name)
         check("no rule matches -> nothing created",
               code == 200 and trig3.get("matched") == 0 and after_nomatch == before_nomatch,
               f"{code} {trig3} before={before_nomatch} after={after_nomatch}")
+
+        # 11b. 幂等作用域：同事件命中两条规则 -> 两张不同工单（不能合并成一张）
+        post_json(
+            base, f"/api/v1/teams/{team}/automation/rules",
+            {"name": "issue-second", "enabled": True, "trigger_source": "issue_opened",
+             "match": {"repo": "org/repo"},
+             "action": {"project_slug": "a1b-proj", "requires_approval": False}}, cookie)
+        code, multi = post_json(
+            base, f"/api/v1/teams/{team}/automation/triggers",
+            {"source": "issue_opened", "external_id": "ISSUE-MULTI", "repo": "org/repo",
+             "title": "multi", "author": "z", "labels": ["bug"]}, cookie)
+        multi_ids = {t.get("id") for t in multi.get("tickets", [])}
+        check("same event matches two rules -> two tickets",
+              code == 200 and multi.get("matched") == 2 and len(multi_ids) == 2,
+              f"{code} {multi}")
+
+        # 11c. 幂等作用域：同 external_id、不同 repo -> 两张不同工单
+        post_json(
+            base, f"/api/v1/teams/{team}/automation/rules",
+            {"name": "pr-any", "enabled": True, "trigger_source": "pr_opened",
+             "match": {},
+             "action": {"project_slug": "a1b-proj", "requires_approval": False}}, cookie)
+        _, pr_a = post_json(
+            base, f"/api/v1/teams/{team}/automation/triggers",
+            {"source": "pr_opened", "external_id": "pr-1", "repo": "repo-a", "title": "a"}, cookie)
+        _, pr_b = post_json(
+            base, f"/api/v1/teams/{team}/automation/triggers",
+            {"source": "pr_opened", "external_id": "pr-1", "repo": "repo-b", "title": "b"}, cookie)
+        pr_a_ids = {t.get("id") for t in pr_a.get("tickets", [])}
+        pr_b_ids = {t.get("id") for t in pr_b.get("tickets", [])}
+        check("same pr id different repo -> two tickets",
+              len(pr_a_ids) == 1 and len(pr_b_ids) == 1 and pr_a_ids != pr_b_ids,
+              f"a={pr_a_ids} b={pr_b_ids}")
 
         # 12. 跨团队 404（用户非成员）
         code, _ = post_json(

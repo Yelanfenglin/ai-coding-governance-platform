@@ -124,3 +124,29 @@ def test_cancel_ack_finalises_assignment_and_ticket() -> None:
     assert any("set status = 'CANCELLED'" in sql for sql, _ in session.calls)
     assert any("update control.dispatch_commands set state = 'acked'" in sql
                for sql, _ in session.calls)
+
+
+def test_second_cancel_while_interrupted_does_not_release_workspace() -> None:
+    """P1-3 回归：daemon 未确认停止前，重复取消不得把 assignment 置 CANCELLED。"""
+    session = _Session({
+        "select status, prompt_storage from control.tickets": ("CANCELLING", "inline"),
+        "from control.assignments": (uuid4(), "INTERRUPTED", 2, uuid4()),
+    })
+    result = _cancel(session)
+    assert result["ok"] is True and result["cancelled"] is False
+    assert result["ticket_status"] == "CANCELLING"
+    assert any("insert into control.dispatch_commands" in sql for sql, _ in session.calls)
+    assert not any("set state = 'CANCELLED'" in sql for sql, _ in session.calls)
+
+
+def test_repeat_cancel_reuses_existing_command() -> None:
+    """已有 pending cancel 命令时不重复新增，仅保持等待。"""
+    session = _Session({
+        "select status, prompt_storage from control.tickets": ("CANCELLING", "inline"),
+        "from control.assignments": (uuid4(), "INTERRUPTED", 2, uuid4()),
+        "from control.dispatch_commands": (1,),
+    })
+    result = _cancel(session)
+    assert result["cancelled"] is False
+    assert not any("insert into control.dispatch_commands" in sql for sql, _ in session.calls)
+    assert not any("set state = 'CANCELLED'" in sql for sql, _ in session.calls)

@@ -324,6 +324,24 @@ class DeviceClient:
                     problems.append("workspace_changed_during_execution")
                     succeeded = False
 
+                # 执行结果先可靠落盘：在任何网络交付（diff/events/final）之前把终态写入
+                # control outbox。上传/回传期间连接断开也不会丢终态；succeeded 先按保守
+                # 值 false 落盘，交付全部成功后再覆盖为真实结果。
+                if not cancel_event.is_set():
+                    self.journal.enqueue_control(
+                        assignment_id,
+                        "final",
+                        {
+                            "type": "assignment.final",
+                            "assignment_id": assignment_id,
+                            "lease_epoch": epoch,
+                            "succeeded": False,
+                            "summary": {
+                                "problems": (problems or []) + ["delivery_pending"],
+                            },
+                        },
+                    )
+
                 if "workspace_changed_during_execution" not in problems:
                     diff_text = collect_diff(before, snapshot(workspace, exclude=exclude))
                     if diff_text:
@@ -344,6 +362,8 @@ class DeviceClient:
                     succeeded = False
 
             if cancel_event.is_set():
+                # 取消收口：撤掉可能已落盘的保守终态，改发 cancel_ack。
+                self.journal.ack_control(assignment_id, "final")
                 frame = {
                     "type": "cancel_ack",
                     "assignment_id": assignment_id,
@@ -417,13 +437,19 @@ class DeviceClient:
         return True
 
     async def _flush_outbox(self, ws: Any) -> None:
-        """重连后先补事件，再补 final/cancel_ack；两者都以服务端 ack 为准。"""
-        for record in self.journal.pending():
-            assignment_id = str(record["assignment_id"])
+        """重连后先补事件，再补 final/cancel_ack；两者都以服务端 ack 为准。
+
+        事件补发必须扫描 outbox 全量（含终态 assignment）：执行结束后 journal 已是
+        finished/failed，只看 `pending()` 会漏掉「事件未 ack 但 final 已发」的情况。
+        先发事件再发 final，保证服务端在 assignment 仍活跃时接收事件。
+        """
+        for assignment_id in self.journal.outbox_assignments():
             events = self.journal.pending_events(assignment_id)
-            if events:
-                epoch = int(record.get("lease_epoch", 1))
-                await self._send_events(ws, assignment_id, epoch, events)
+            if not events:
+                continue
+            record = self.journal.load(assignment_id) or {}
+            epoch = int(record.get("lease_epoch") or events[0].get("lease_epoch") or 1)
+            await self._send_events(ws, assignment_id, epoch, events)
         for assignment_id, kind, frame in self.journal.pending_controls():
             await self._send_control(ws, assignment_id, kind, frame)
 

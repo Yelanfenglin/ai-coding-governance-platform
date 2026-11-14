@@ -212,6 +212,27 @@ services:
       postgres:
         condition: service_healthy
 
+  # 执行租约对账常驻 worker：扫过期 execution lease，把失联任务置 INTERRUPTED。
+  # 用平台级连接跨团队扫描（与 app.reconcile 一致）；不暴露端口、不跑迁移。
+  # 注意：这是配置变更，需下次 `docker compose up -d` 才会启动该服务。
+  reconcile-worker:
+    image: embedded-ai-coding-control-api:latest
+    build: ./apps/control-api
+    restart: unless-stopped
+    environment:
+      CONTROL_DATABASE_URL: postgresql+psycopg://rag:${POSTGRES_PASSWORD}@postgres:5432/control
+    command:
+      - python
+      - -m
+      - app.reconcile
+      - --interval
+      - "60"
+      - --limit
+      - "100"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 volumes:
   pg-data:
   agent-workspace:

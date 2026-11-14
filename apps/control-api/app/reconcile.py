@@ -89,6 +89,73 @@ async def reconcile_expired_leases(
     return {"scanned": len(rows), "interrupted": interrupted}
 
 
+EXPIRED_OFFERS = text(
+    """
+select c.assignment_id, c.team_id, a.ticket_id
+from control.dispatch_commands c
+join control.assignments a on a.id = c.assignment_id
+where c.kind = 'offer' and c.state in ('pending', 'sent')
+  and c.expires_at < :now and a.state = 'OFFERED'
+order by c.expires_at
+limit :limit
+for update of c skip locked
+"""
+)
+
+
+async def reconcile_expired_offers(
+    session: AsyncSession, *, now: datetime | None = None, limit: int = 100
+) -> dict[str, int]:
+    """回收「从未领取、offer 命令已过期」的 OFFERED assignment，释放工作区。
+
+    daemon 掉线错过 offer 后 assignment 停在 OFFERED，活跃部分唯一索引会让同一
+    workspace 无法再派工；执行租约扫描看不到它（没有 execution lease），必须单独回收。
+    """
+    moment = now or datetime.now(UTC)
+    rows = (await session.execute(EXPIRED_OFFERS, {"now": moment, "limit": limit})).all()
+    expired = 0
+    for assignment_id, team_id, ticket_id in rows:
+        changed = (
+            await session.execute(
+                text(
+                    "update control.assignments set state = 'CANCELLED', finished_at = now() "
+                    "where id = :a and state = 'OFFERED' returning id"
+                ),
+                {"a": str(assignment_id)},
+            )
+        ).first()
+        if changed is None:
+            continue
+        await session.execute(
+            text(
+                "update control.tickets set status = 'CANCELLED', updated_at = :now "
+                "where id = :id and team_id = :t "
+                "  and status in ('QUEUED', 'DISPATCHING', 'BLOCKED')"
+            ),
+            {"now": moment, "id": str(ticket_id), "t": str(team_id)},
+        )
+        await session.execute(
+            text(
+                "update control.dispatch_commands set state = 'expired' "
+                "where assignment_id = :a and kind = 'offer' and state in ('pending', 'sent')"
+            ),
+            {"a": str(assignment_id)},
+        )
+        await ensure_stream_cursor(session, ticket_id)
+        await append_ticket_event(
+            session,
+            team_id=team_id,
+            ticket_id=ticket_id,
+            event_type="ticket.offer_expired",
+            payload={"assignment_id": str(assignment_id),
+                     "reason": "offer expired before claim"},
+            assignment_id=assignment_id,
+        )
+        expired += 1
+    await session.commit()
+    return {"scanned": len(rows), "expired": expired}
+
+
 def _platform_session_factory() -> tuple[Any, async_sessionmaker[AsyncSession]]:
     engine = create_async_engine(settings.database_url, pool_pre_ping=True)
     factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
@@ -99,7 +166,13 @@ async def run_once(limit: int = 100) -> dict[str, int]:
     engine, factory = _platform_session_factory()
     try:
         async with factory() as session:
-            return await reconcile_expired_leases(session, limit=limit)
+            leases = await reconcile_expired_leases(session, limit=limit)
+            offers = await reconcile_expired_offers(session, limit=limit)
+            return {
+                **leases,
+                "offers_scanned": offers["scanned"],
+                "offers_expired": offers["expired"],
+            }
     finally:
         await engine.dispose()
 

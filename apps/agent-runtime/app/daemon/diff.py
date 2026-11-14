@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import re
 from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 
@@ -29,7 +30,135 @@ TEXT_SUFFIXES = {
     ".cpp", ".hpp", ".java", ".go", ".rs", ".rb", ".php", ".env", ".gitignore",
 }
 
-SKIP_DIRS = {".git", "__pycache__", ".venv", "node_modules", ".pytest_cache", ".ruff_cache"}
+SKIP_DIRS = {
+    ".git", "__pycache__", ".venv", "node_modules", ".pytest_cache", ".ruff_cache",
+    # 运行时/构建产物：不属于可交付代码，且可能夹带凭据或大体积数据。
+    "logs", ".cache", ".mypy_cache", "htmlcov", "coverage",
+}
+
+#: 凭据/密钥类文件默认绝不进入 Diff（宁可漏报，不上传密钥）。
+SENSITIVE_NAMES = {
+    ".npmrc", ".pypirc", ".netrc", ".git-credentials", "credentials",
+    "credentials.json", "secrets.json", "secrets.yaml", "secrets.yml",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+}
+SENSITIVE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".crt", ".der", ".keystore", ".jks"}
+
+
+def _is_sensitive(name: str) -> bool:
+    low = name.lower()
+    if low == ".env" or low.startswith(".env."):
+        return True
+    if low in SENSITIVE_NAMES:
+        return True
+    if any(low.startswith(prefix) for prefix in ("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519")):
+        return True
+    if Path(low).suffix in SENSITIVE_SUFFIXES:
+        return True
+    return low.endswith(".log")
+
+
+def _parse_gitignore(path: Path) -> list[str]:
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    return [
+        line.strip()
+        for line in lines
+        if line.strip() and not line.strip().startswith(("#", "!"))
+    ]
+
+
+def _load_gitignores(base: Path) -> list[tuple[str, list[str]]]:
+    """收集 workspace 内**所有层级**的 `.gitignore`，返回 (目录相对路径, 模式)。
+
+    只读根目录会漏掉 `service/.gitignore` 这类嵌套规则；Git 的语义是每层
+    `.gitignore` 相对自身目录生效，这里按同样方式分层匹配。
+    """
+    entries: list[tuple[str, list[str]]] = []
+    for path in base.rglob(".gitignore"):
+        try:
+            rel_dir = path.parent.relative_to(base)
+        except ValueError:
+            continue
+        if any(part in SKIP_DIRS for part in rel_dir.parts):
+            continue
+        patterns = _parse_gitignore(path)
+        if patterns:
+            entries.append(("" if not rel_dir.parts else rel_dir.as_posix(), patterns))
+    return entries
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """gitignore 风格 glob -> 正则；`**/` 表示零层或多层目录（Git 语义）。"""
+    i, n = 0, len(pattern)
+    out: list[str] = ["^"]
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                i += 2
+                if i < n and pattern[i] == "/":
+                    out.append("(?:.*/)?")  # **/ 可匹配 0 层目录
+                    i += 1
+                else:
+                    out.append(".*")
+            else:
+                out.append("[^/]*")
+                i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def _match_patterns(rel_parts: tuple[str, ...], rel: str, patterns: list[str]) -> bool:
+    import fnmatch
+
+    for pattern in patterns:
+        directory_only = pattern.endswith("/")
+        candidate = pattern[:-1] if directory_only else pattern
+        if not candidate:
+            continue
+        anchored = candidate.startswith("/") or "/" in candidate
+        candidate = candidate.lstrip("/")
+        if anchored:
+            matcher = _glob_to_regex(candidate)
+            # 父目录命中时，其后代也忽略；末尾 / 的规则只匹配目录。
+            paths = ["/".join(rel_parts[:end]) for end in range(1, len(rel_parts))]
+            if not directory_only:
+                paths.append(rel)
+            if any(matcher.match(path) for path in paths):
+                return True
+        elif any(
+            fnmatch.fnmatch(part, candidate)
+            for part in (rel_parts[:-1] if directory_only else rel_parts)
+        ):
+            return True
+    return False
+
+
+def _gitignore_match(
+    rel_parts: tuple[str, ...], rel: str, entries: list[tuple[str, list[str]]]
+) -> bool:
+    for base_dir, patterns in entries:
+        if base_dir:
+            prefix = base_dir + "/"
+            if not rel.startswith(prefix):
+                continue
+            sub = rel[len(prefix):]
+        else:
+            sub = rel
+        if not sub:
+            continue
+        if _match_patterns(tuple(sub.split("/")), sub, patterns):
+            return True
+    return False
 
 
 class Snapshot(Mapping[str, bytes]):
@@ -81,9 +210,21 @@ def snapshot(
     notes: list[str] = []
     omitted: set[str] = set()
     count = 0
+    ignore_patterns = _load_gitignores(base)
     for path in sorted(base.rglob("*")):
         rel = path.relative_to(base).as_posix()
-        if any(part in SKIP_DIRS for part in path.relative_to(base).parts):
+        rel_parts = path.relative_to(base).parts
+        if any(part in SKIP_DIRS for part in rel_parts):
+            continue
+        # 凭据/密钥默认剔除：哪怕改动就在 .env，也不把新旧密钥送进 Diff。
+        if _is_sensitive(path.name):
+            notes.append(f"sensitive file skipped: {rel}")
+            omitted.add(rel)
+            continue
+        # 遵循工作区忽略规则：被 .gitignore 排除的文件不属于可交付差异。
+        if ignore_patterns and _gitignore_match(rel_parts, rel, ignore_patterns):
+            notes.append(f"gitignored file skipped: {rel}")
+            omitted.add(rel)
             continue
         if count >= MAX_FILES:
             # 不 break：继续记录被省略的路径，collect_diff 才不会误报删除。
@@ -104,7 +245,7 @@ def snapshot(
             continue
         if any(resolved == skip or skip in resolved.parents for skip in skips):
             continue
-        if path.suffix.lower() not in TEXT_SUFFIXES and path.name not in {".gitignore", ".env"}:
+        if path.suffix.lower() not in TEXT_SUFFIXES and path.name != ".gitignore":
             continue
         try:
             if path.stat().st_size > MAX_FILE_BYTES:

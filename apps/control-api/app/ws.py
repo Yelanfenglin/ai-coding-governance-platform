@@ -27,7 +27,9 @@ from .dispatch_service import (
     cancel_ack,
     claim_assignment,
     finalize_assignment,
+    pending_cancels,
     pending_offers,
+    renew_execution_leases,
 )
 from .pop import (
     CONNECT_TIMEOUT_SECONDS,
@@ -199,6 +201,9 @@ async def device_socket(ws: WebSocket) -> None:
             await set_app_role(session)
             for offer in await pending_offers(session, device_id=device_id):
                 await send(offer)
+            # 离线取消也要补发；daemon 收到后回 cancel_ack 收口。
+            for cancel in await pending_cancels(session, device_id=device_id):
+                await send(cancel)
 
         while True:
             try:
@@ -212,6 +217,12 @@ async def device_socket(ws: WebSocket) -> None:
                 continue
             kind = message.get("type")
             if kind == "heartbeat":
+                # 先续租再回 ack：ack 代表「本次心跳已生效」，客户端收到 ack 后
+                # 立即读租约必须看到已延长，否则长任务仍可能被 reconcile 误判失联。
+                with suppress(Exception):
+                    async with SessionLocal() as hb_session:
+                        await set_app_role(hb_session)
+                        await renew_execution_leases(hb_session, device_id=device_id)
                 await send(
                     {"type": "heartbeat_ack", "server_time": datetime.now(UTC).isoformat()}
                 )

@@ -13,6 +13,8 @@ from __future__ import annotations
 import asyncio
 from uuid import uuid4
 
+from sqlalchemy.exc import IntegrityError
+
 import app.dispatch_service as dispatch_service
 from app.dispatch_service import ack_events, claim_assignment, retry_assignment
 
@@ -55,6 +57,9 @@ class _Session:
 
     async def commit(self) -> None:
         self.calls.append(("commit", None))
+
+    async def rollback(self) -> None:
+        self.calls.append(("rollback", None))
 
 
 async def _gate_ok(_session) -> _Gate:
@@ -134,3 +139,94 @@ def test_ack_rejects_stale_epoch(monkeypatch) -> None:
     ))
     assert result["code"] == 409
     assert not any("insert into control.ticket_events" in sql for sql, _ in session.calls)
+
+
+class _ConflictSession(_Session):
+    """插入新 assignment 时抛 IntegrityError，模拟工作区仍被占用。"""
+
+    async def execute(self, statement: object, params: object = None):
+        if "insert into control.assignments" in str(statement):
+            raise IntegrityError("insert", {}, Exception("duplicate workspace"))
+        return await super().execute(statement, params)
+
+
+def test_retry_interrupted_closes_old_attempt_before_insert(monkeypatch) -> None:
+    """P1-5 回归：INTERRUPTED 仍在活跃唯一索引内，必须先置 FAILED 再插新 attempt。"""
+    monkeypatch.setattr(dispatch_service, "evaluate_dispatch_gate", _gate_ok)
+    session = _Session({
+        "select status, prompt_storage, project_id from control.tickets":
+            ("INTERRUPTED", "inline", uuid4()),
+        "from control.assignments where team_id = :t and ticket_id = :ticket":
+            _latest("INTERRUPTED", 1, 1),
+    })
+    result = _retry(session)
+    assert result["ok"] is True
+    sqls = [sql for sql, _ in session.calls]
+    fail_idx = next(i for i, s in enumerate(sqls) if "set state = 'FAILED'" in s)
+    insert_idx = next(i for i, s in enumerate(sqls) if "insert into control.assignments" in s)
+    assert fail_idx < insert_idx
+
+
+def test_retry_workspace_conflict_returns_409(monkeypatch) -> None:
+    monkeypatch.setattr(dispatch_service, "evaluate_dispatch_gate", _gate_ok)
+    session = _ConflictSession({
+        "select status, prompt_storage, project_id from control.tickets":
+            ("INTERRUPTED", "inline", uuid4()),
+        "from control.assignments where team_id = :t and ticket_id = :ticket":
+            _latest("INTERRUPTED", 1, 1),
+    })
+    result = _retry(session)
+    assert result["code"] == 409
+    assert any(call[0] == "rollback" for call in session.calls)
+    assert not any(call[0] == "commit" for call in session.calls)
+
+
+def test_retry_blocked_while_cancel_awaits_stop_ack(monkeypatch) -> None:
+    """P1 补：取消尚未确认时不得重排，否则会提前释放工作区、允许双执行。"""
+    monkeypatch.setattr(dispatch_service, "evaluate_dispatch_gate", _gate_ok)
+    session = _Session({
+        "select status, prompt_storage, project_id from control.tickets":
+            ("CANCELLING", "inline", uuid4()),
+        "from control.assignments where team_id = :t and ticket_id = :ticket":
+            _latest("INTERRUPTED", 1, 1),
+        "select 1 from control.dispatch_commands": (1,),
+    })
+    result = _retry(session)
+    assert result["code"] == 409
+    assert "cancel in progress" in str(result["detail"])
+    assert not any("set state = 'FAILED'" in sql for sql, _ in session.calls)
+    assert not any("insert into control.assignments" in sql for sql, _ in session.calls)
+
+
+def test_ack_accepts_terminal_assignment_without_newer_attempt(monkeypatch) -> None:
+    """P1 补：事件回传失败但终态已 ack 时，重连补发必须被接受（交付≠执行状态）。"""
+    monkeypatch.setattr(dispatch_service, "evaluate_dispatch_gate", _gate_ok)
+    session = _Session({
+        "select team_id from control.device_team_grants": (uuid4(),),
+        "from control.assignments a": (uuid4(),),
+    })
+    result = asyncio.run(ack_events(
+        session, device_id=uuid4(), assignment_id=uuid4(), lease_epoch=1,
+        events=[{"event_id": str(uuid4()), "sequence": 1, "type": "daemon.step"}],
+    ))
+    assert result["ok"] is True
+    sql = next(s for s, _ in session.calls if "from control.assignments a" in s)
+    # 终态接受仍受「无更新 attempt」约束，避免旧 attempt 事件污染重排后的序号。
+    assert "not exists" in sql and "attempt_no > a.attempt_no" in sql
+    # assignment 的成功终态是 FINISHED（COMPLETED 是 ticket 的状态，写错会导致重放 409）。
+    assert "'FINISHED'" in sql and "'COMPLETED'" not in sql
+
+
+def test_event_ack_only_confirms_offer_command(monkeypatch) -> None:
+    """P1 补：普通事件 ACK 不得把 cancel 命令标成 acked（否则绕过 retry 拦截）。"""
+    monkeypatch.setattr(dispatch_service, "evaluate_dispatch_gate", _gate_ok)
+    session = _Session({
+        "select team_id from control.device_team_grants": (uuid4(),),
+        "from control.assignments a": (uuid4(),),
+    })
+    asyncio.run(ack_events(
+        session, device_id=uuid4(), assignment_id=uuid4(), lease_epoch=1,
+        events=[{"event_id": str(uuid4()), "sequence": 1, "type": "daemon.step"}],
+    ))
+    cmd_sql = next(s for s, _ in session.calls if "update control.dispatch_commands" in s)
+    assert "kind = 'offer'" in cmd_sql and "kind = 'cancel'" not in cmd_sql

@@ -77,6 +77,7 @@ E2E_CHECKS: list[tuple[str, list[str], str]] = [
     ("A0b platform admin drain", ["scripts/verify_a0b_platform_admin.py"], "agent"),
     ("A1b automation", ["scripts/verify_a1b_automation.py"], "agent"),
     ("A1b git webhook", ["scripts/verify_a1b_git_webhook.py"], "agent"),
+    ("Recovery cancel/offer/terminal", ["scripts/verify_recovery.py"], "agent"),
 ]
 
 

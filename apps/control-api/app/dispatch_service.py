@@ -14,11 +14,15 @@ import json
 from uuid import UUID, uuid4
 
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .crypto import PromptCipherError, decrypt_prompt
 from .dispatch_gate import evaluate_dispatch_gate
 from .events import append_ticket_event, ensure_stream_cursor
+
+#: execution lease 时长；与 claim 创建租约时的 `interval '1 hour'` 保持一致。
+EXECUTION_LEASE_SECONDS = 3600
 
 ACTIVE_STATES = ("OFFERED", "CLAIMED", "RUNNING", "INTERRUPTED", "RECONCILING")
 CLAIMED_STATES = ("CLAIMED", "RUNNING")
@@ -134,14 +138,39 @@ async def claim_assignment(
     }
 
 
+async def renew_execution_leases(
+    session: AsyncSession, *, device_id: UUID | str,
+    ttl_seconds: int = EXECUTION_LEASE_SECONDS,
+) -> int:
+    """心跳续租：把该设备的 execution lease 到期时间推到 now()+ttl。
+
+    按 `assignment_leases.owner`（claim 时写入 device_id）续租，**不 join assignments**：
+    assignments 有 FORCE RLS，而心跳会话没有租户上下文，join 会被过滤成 0 行。
+    assignment_leases 本身无 RLS，按 owner 更新即可；不续租的话长任务会在
+    1 小时后被 reconcile 误判失联。
+    """
+    result = await session.execute(
+        text(
+            "update control.assignment_leases "
+            "set expires_at = now() + make_interval(secs => :ttl), updated_at = now() "
+            "where lease_kind = 'execution' and owner = :d"
+        ),
+        {"ttl": int(ttl_seconds), "d": str(device_id)},
+    )
+    await session.commit()
+    return result.rowcount or 0
+
+
 async def ack_events(
     session: AsyncSession, *, device_id: UUID | str, assignment_id: UUID | str,
     lease_epoch: int, events: list[dict[str, object]],
 ) -> dict[str, object]:
-    """只接受**当前活跃 attempt 且 epoch 匹配**的上报。
+    """接受 epoch 匹配的事件上报：活跃 attempt，或**已被本 ticket 取代前**的终态 attempt。
 
-    旧 attempt 的 ack 必须拒绝：重排后旧 assignment 已 FAILED/INTERRUPTED，
-    否则 daemon 的迟到事件会污染新 attempt 的序号。
+    交付确认与执行状态解耦：事件回传失败、终态却已 ack 时，重连补发必须被接受
+    （否则事件永久滞留本地）。但若该 attempt 已被**更高 attempt_no 的重排**取代，
+    迟到的旧事件仍拒绝，避免污染新 attempt 的序号。事件按 `source_event_id` 去重，
+    重复补发不会产生重复行。
     """
     team_id = await team_for_device(session, device_id)
     if team_id is None:
@@ -150,9 +179,15 @@ async def ack_events(
     row = (
         await session.execute(
             text(
-                "select ticket_id from control.assignments "
-                "where id = :a and team_id = :t and device_id = :d "
-                "  and lease_epoch = :e and state in ('CLAIMED', 'RUNNING')"
+                "select a.ticket_id from control.assignments a "
+                "where a.id = :a and a.team_id = :t and a.device_id = :d "
+                "  and a.lease_epoch = :e "
+                "  and (a.state in ('CLAIMED', 'RUNNING') "
+                "       or (a.state in ('FAILED', 'FINISHED', 'CANCELLED', 'INTERRUPTED') "
+                "           and not exists ("
+                "             select 1 from control.assignments b "
+                "             where b.ticket_id = a.ticket_id "
+                "               and b.attempt_no > a.attempt_no)))"
             ),
             {"a": str(assignment_id), "t": str(team_id), "d": str(device_id),
              "e": int(lease_epoch)},
@@ -165,8 +200,10 @@ async def ack_events(
 
     await session.execute(
         text(
+            # 只确认 offer 命令；cancel 命令必须由 cancel_ack 确认，
+            # 否则普通事件 ACK 会把取消命令标成 acked，绕过 retry 的「取消未确认」拦截。
             "update control.dispatch_commands set state = 'acked', ack_at = now() "
-            "where assignment_id = :a and state in ('pending', 'sent')"
+            "where assignment_id = :a and kind = 'offer' and state in ('pending', 'sent')"
         ),
         {"a": str(assignment_id)},
     )
@@ -240,6 +277,36 @@ async def retry_assignment(
     lease_epoch = int(latest[2]) + 1
     device_id, binding_id, identity_hash = latest[5], latest[6], latest[7]
 
+    # INTERRUPTED 可能是「已发取消、等 daemon 确认停止」。此时 daemon 可能仍在执行，
+    # 直接结束旧 attempt 会提前释放工作区，新任务就能在同一 workspace 上跑（双执行）。
+    # 必须等取消 ack 收口后再允许重排。
+    if state == "INTERRUPTED":
+        pending_cancel = (
+            await session.execute(
+                text(
+                    "select 1 from control.dispatch_commands "
+                    "where assignment_id = :a and kind = 'cancel' "
+                    "  and state in ('pending', 'sent') limit 1"
+                ),
+                {"a": str(latest[0])},
+            )
+        ).first()
+        if pending_cancel is not None:
+            return {"ok": False, "code": 409,
+                    "detail": "cancel in progress; wait for daemon stop confirmation before retry"}
+
+    # 旧 attempt 若仍是 INTERRUPTED，它仍在活跃部分唯一索引里；不先结束旧 attempt，
+    # 新 OFFERED 会撞 assignments_active_binding_uniq（此前直接 500）。
+    # 语义上旧 attempt 已被本次重排取代，置 FAILED 并从活跃集合移除。
+    if state == "INTERRUPTED":
+        await session.execute(
+            text(
+                "update control.assignments set state = 'FAILED', finished_at = now() "
+                "where id = :a and state = 'INTERRUPTED' returning id"
+            ),
+            {"a": str(latest[0])},
+        )
+
     event_id = uuid4()
     await session.execute(
         text(
@@ -255,21 +322,28 @@ async def retry_assignment(
         },
     )
     assignment_id = uuid4()
-    await session.execute(
-        text(
-            "insert into control.assignments "
-            "(id, team_id, ticket_id, project_id, device_id, workspace_binding_id, "
-            " workspace_identity_hash, attempt_no, state, lease_epoch) "
-            "values (:id, :t, :ticket, :project, :device, :wb, :hash, :attempt, "
-            "        'OFFERED', :epoch)"
-        ),
-        {
-            "id": str(assignment_id), "t": str(team_id), "ticket": str(ticket_id),
-            "project": str(project_id), "device": str(device_id),
-            "wb": str(binding_id), "hash": identity_hash,
-            "attempt": attempt_no, "epoch": lease_epoch,
-        },
-    )
+    try:
+        await session.execute(
+            text(
+                "insert into control.assignments "
+                "(id, team_id, ticket_id, project_id, device_id, workspace_binding_id, "
+                " workspace_identity_hash, attempt_no, state, lease_epoch) "
+                "values (:id, :t, :ticket, :project, :device, :wb, :hash, :attempt, "
+                "        'OFFERED', :epoch)"
+            ),
+            {
+                "id": str(assignment_id), "t": str(team_id), "ticket": str(ticket_id),
+                "project": str(project_id), "device": str(device_id),
+                "wb": str(binding_id), "hash": identity_hash,
+                "attempt": attempt_no, "epoch": lease_epoch,
+            },
+        )
+    except IntegrityError:
+        # 同一 device+workspace 仍有别的活跃 attempt（并发/未收敛）：保留工作区互斥，
+        # 整笔重排回滚（含此前写入的 domain_event），返回可重试的 409。
+        await session.rollback()
+        return {"ok": False, "code": 409,
+                "detail": "workspace still occupied by another active attempt"}
     command_key = hashlib.sha256(f"{event_id}:offer".encode()).hexdigest()
     await session.execute(
         text(
@@ -302,6 +376,7 @@ async def retry_assignment(
     return {
         "ok": True, "assignment_id": str(assignment_id), "attempt_no": attempt_no,
         "lease_epoch": lease_epoch, "ticket_sequence": sequence,
+        "device_id": str(device_id),
     }
 
 
@@ -417,12 +492,70 @@ async def cancel_ticket(
                 "ticket_status": "CANCELLING", "assignment_id": str(assignment_id),
                 "device_id": str(device_id), "lease_epoch": epoch}
 
+    if state in ("INTERRUPTED", "RECONCILING"):
+        # 已在等待 daemon 确认停止：绝不能再把 assignment 置 CANCELLED 提前释放工作区，
+        # 否则同一 workspace 可被新派工占用，而本地任务可能仍在执行。
+        # 复用已有 cancel 命令；若没有（中断来自 reconcile/租约过期），补发一条。
+        existing_cmd = (
+            await session.execute(
+                text(
+                    "select 1 from control.dispatch_commands "
+                    "where assignment_id = :a and kind = 'cancel' "
+                    "  and state in ('pending', 'sent') limit 1"
+                ),
+                {"a": str(assignment_id)},
+            )
+        ).first()
+        if existing_cmd is None:
+            event_id = uuid4()
+            await session.execute(
+                text(
+                    "insert into control.domain_events "
+                    "(event_id, team_id, event_type, aggregate_type, aggregate_id, payload) "
+                    "values (:e, :t, 'ticket.cancel_requested', 'ticket', :a, cast(:p as jsonb))"
+                ),
+                {"e": str(event_id), "t": str(team_id), "a": str(ticket_id),
+                 "p": json.dumps({"ticket_id": str(ticket_id),
+                                  "assignment_id": str(assignment_id),
+                                  "reason": reason or "cancelled"})},
+            )
+            command_key = hashlib.sha256(f"{event_id}:cancel".encode()).hexdigest()
+            await session.execute(
+                text(
+                    "insert into control.dispatch_commands "
+                    "(team_id, assignment_id, device_id, command_key, source_event_id, kind, state, "
+                    " expires_at) "
+                    "values (:t, :a, :d, :k, :e, 'cancel', 'pending', now() + interval '5 minutes')"
+                ),
+                {"t": str(team_id), "a": str(assignment_id), "d": str(device_id),
+                 "k": command_key, "e": str(event_id)},
+            )
+            await append_ticket_event(
+                session, team_id=team_id, ticket_id=ticket_id,
+                event_type="ticket.cancel_requested",
+                payload={"assignment_id": str(assignment_id), "lease_epoch": epoch,
+                         "reason": reason or "cancelled", "retry": True},
+                assignment_id=assignment_id,
+            )
+        await session.execute(
+            text(
+                "update control.tickets set status = 'CANCELLING', updated_at = now() "
+                "where id = :id and team_id = :t "
+                "  and status not in ('CANCELLED', 'COMPLETED', 'FAILED')"
+            ),
+            {"id": str(ticket_id), "t": str(team_id)},
+        )
+        await session.commit()
+        return {"ok": True, "cancelled": False, "command": "cancel",
+                "ticket_status": "CANCELLING", "assignment_id": str(assignment_id),
+                "device_id": str(device_id), "lease_epoch": epoch, "pending": True}
+
+    # OFFERED：daemon 还没 claim，直接收口是安全的。
     changed = (
         await session.execute(
             text(
                 "update control.assignments set state = 'CANCELLED', finished_at = now() "
-                "where id = :a and state in ('OFFERED', 'INTERRUPTED', 'RECONCILING') "
-                "returning id"
+                "where id = :a and state = 'OFFERED' returning id"
             ),
             {"a": str(assignment_id)},
         )
@@ -644,3 +777,40 @@ async def pending_offers(session: AsyncSession, *, device_id: UUID | str) -> lis
             }
         )
     return offers
+
+
+async def pending_cancels(
+    session: AsyncSession, *, device_id: UUID | str
+) -> list[dict[str, object]]:
+    """重连补偿：把仍未确认的 cancel 命令重新下发给设备。
+
+    离线取消只入库、不在线；握手后若只补 offer，取消永远到不了 daemon，ticket 会停在
+    CANCELLING。cancel 由 daemon 回 `cancel_ack` 收口，必须能补发。
+    """
+    team_id = await team_for_device(session, device_id)
+    if team_id is None:
+        return []
+    await bind_team(session, team_id)
+    rows = (
+        await session.execute(
+            text(
+                "select c.assignment_id, a.lease_epoch "
+                "from control.dispatch_commands c "
+                "join control.assignments a on a.id = c.assignment_id "
+                "where c.device_id = :d and c.team_id = :t and c.kind = 'cancel' "
+                "  and c.state in ('pending', 'sent') and c.expires_at > now() "
+                "  and a.state in ('INTERRUPTED', 'RECONCILING', 'CLAIMED', 'RUNNING') "
+                "order by c.created_at"
+            ),
+            {"d": str(device_id), "t": str(team_id)},
+        )
+    ).all()
+    return [
+        {
+            "type": "cancel.request",
+            "assignment_id": str(r[0]),
+            "lease_epoch": int(r[1]),
+            "reason": "cancelled",
+        }
+        for r in rows
+    ]

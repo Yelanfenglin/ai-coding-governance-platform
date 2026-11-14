@@ -578,15 +578,16 @@ class _CandidateRepository:
         self.created = 0
 
     async def find_identical(
-        self, product: str, version: str, file_sha256: str
+        self, product: str, version: str, file_sha256: str, team_id: str = "legacy"
     ) -> dict[str, object] | None:
         if self.candidate is None:
             return None
         if (
+            self.candidate.get("team_id", "legacy"),
             self.candidate["product"],
             self.candidate["version"],
             self.candidate["file_sha256"],
-        ) == (product, version, file_sha256):
+        ) == (team_id, product, version, file_sha256):
             return self.candidate
         return None
 
