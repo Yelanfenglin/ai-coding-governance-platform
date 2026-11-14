@@ -151,6 +151,14 @@ jobs:
         env:
           PGPASSWORD: ci
         run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/verify_schema_0012.sql
+      - name: Apply 0013 Kafka dead-letter columns
+        env:
+          PGPASSWORD: ci
+        run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/schema-0013-kafka-dead-letters.sql
+      - name: Assert 0013 dead-letter failure_id index
+        env:
+          PGPASSWORD: ci
+        run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/verify_schema_0013.sql
       - name: Assert protocol version sync (N-1 compatibility)
         run: python scripts/check_protocol_sync.py
       - name: Assert role-table grants matrix

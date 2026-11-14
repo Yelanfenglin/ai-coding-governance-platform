@@ -66,12 +66,24 @@ class Settings(BaseSettings):
     # K3 消费者：两组独立 group，关闭自动提交，PG 提交后才提交 offset。
     kafka_stats_group_id: str = "lab-ticket-stats-v1"
     kafka_activity_group_id: str = "lab-ticket-activity-v1"
-    kafka_consumer_max_poll_records: int = 100
-    # 必须显著大于单条最慢处理（含死信落库），否则处理中被踢出组、反复重平衡。
+    # K4 背压初始值（计划 §6.3）：限制一次拉取的条数与字节数。
+    kafka_consumer_max_poll_records: int = 30
+    kafka_consumer_fetch_max_bytes: int = 4 * 1024 * 1024
+    kafka_consumer_max_partition_fetch_bytes: int = 1024 * 1024
+    # 必须显著大于单条最慢处理（含死信发布+落库），否则处理中被踢出组、反复重平衡。
     kafka_consumer_max_poll_interval_ms: int = 300_000
-    kafka_consumer_session_timeout_ms: int = 45_000
+    kafka_consumer_session_timeout_ms: int = 10_000
+    kafka_consumer_heartbeat_interval_ms: int = 3_000
+    kafka_consumer_rebalance_timeout_ms: int = 30_000
     kafka_consumer_poll_seconds: float = 0.5
     kafka_consumer_retry_max_backoff_seconds: int = 30
+    # K4 死信发布：DLQ 不可用时暂停分区，所以启停都要有时间边界。
+    kafka_dlq_send_timeout_seconds: float = 10.0
+    kafka_dlq_producer_start_timeout_seconds: float = 10.0
+    kafka_dlq_producer_stop_timeout_seconds: float = 5.0
+    # K4 定向重放：读死信用的临时 group 前缀与空闲退出时间。
+    kafka_replay_reader_group_prefix: str = "lab-replay-reader"
+    kafka_replay_idle_seconds: float = 3.0
 
 
 settings = Settings()

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import logging
 import signal
@@ -37,6 +38,7 @@ from .contracts import (
     SUPPORTED_EVENT_TYPES,
     content_hash,
 )
+from .dlq import DlqPublisher, build_failure, dlq_topic, replay_topic
 from .projections import apply_ticket_activity, apply_ticket_stats
 
 logger = logging.getLogger("kafka.consumer")
@@ -70,9 +72,12 @@ where consumer_id = :consumer and event_id = (:event_id)::uuid
 
 _DEAD_LETTER = text(
     """
-insert into control_lab.consumer_dead_letters (consumer_id, event_id, reason, payload)
-values (:consumer, (:event_id)::uuid, :reason, (:payload)::jsonb)
-on conflict (consumer_id, event_id) do update
+insert into control_lab.consumer_dead_letters
+    (consumer_id, event_id, failure_id, source_topic, source_partition, source_offset,
+     reason, payload)
+values (:consumer, (:event_id)::uuid, (:failure_id)::uuid, :source_topic,
+        :source_partition, :source_offset, :reason, (:payload)::jsonb)
+on conflict (consumer_id, failure_id) where failure_id is not null do update
 set reason = excluded.reason, payload = excluded.payload
 """
 )
@@ -148,17 +153,26 @@ class EventConsumer:
         group_id: str,
         handler: Handler,
         session_factory: async_sessionmaker[AsyncSession],
+        group_key: str = "stats",
         consumer_factory: Callable[[], Any] | None = None,
+        dlq_publisher: DlqPublisher | None = None,
         topic: str | None = None,
         worker_id: str | None = None,
         max_records: int | None = None,
         max_attempts: int = 4,
     ) -> None:
         self._group_id = group_id
+        self._group_key = group_key
         self._handler = handler
         self._session_factory = session_factory
         self._factory = consumer_factory or self._default_factory
-        self._topic = topic or settings.kafka_topic
+        self._base_topic = topic or settings.kafka_topic
+        self._topic = self._base_topic
+        # 只订阅「主 Topic + 本组 replay Topic」：重放不能回流公共主 Topic，
+        # 否则另一个已经处理成功的消费组会重复收到。
+        self._replay_topic = replay_topic(group_key, self._base_topic)
+        self._dlq_topic = dlq_topic(group_key, self._base_topic)
+        self._publisher = dlq_publisher or DlqPublisher(topic=self._dlq_topic)
         self._worker_id = worker_id or group_id
         self._max_records = int(max_records or settings.kafka_consumer_max_poll_records)
         self._max_attempts = max(1, int(max_attempts))
@@ -170,6 +184,7 @@ class EventConsumer:
 
         return AIOKafkaConsumer(
             self._topic,
+            self._replay_topic,
             bootstrap_servers=settings.kafka_bootstrap_servers,
             group_id=self._group_id,
             client_id=self._worker_id,
@@ -177,9 +192,14 @@ class EventConsumer:
             enable_auto_commit=False,
             # 新组必须显式初始化，否则首次 poll 抛 NoOffsetForPartitionError。
             auto_offset_reset="none",
+            # 背压：限制一次拉取的条数与字节数（计划 §6.3）。
             max_poll_records=self._max_records,
+            fetch_max_bytes=settings.kafka_consumer_fetch_max_bytes,
+            max_partition_fetch_bytes=settings.kafka_consumer_max_partition_fetch_bytes,
             max_poll_interval_ms=settings.kafka_consumer_max_poll_interval_ms,
             session_timeout_ms=settings.kafka_consumer_session_timeout_ms,
+            heartbeat_interval_ms=settings.kafka_consumer_heartbeat_interval_ms,
+            rebalance_timeout_ms=settings.kafka_consumer_rebalance_timeout_ms,
         )
 
     # ---- 生命周期 -------------------------------------------------------
@@ -205,7 +225,7 @@ class EventConsumer:
             listener = _Listener()
 
         self._consumer = consumer
-        consumer.subscribe([self._topic], listener=listener)
+        consumer.subscribe([self._topic, self._replay_topic], listener=listener)
         await consumer.start()
         return consumer
 
@@ -217,6 +237,7 @@ class EventConsumer:
                 await asyncio.wait_for(consumer.stop(), timeout=10)
             except Exception:  # noqa: BLE001 - 关闭失败不影响退出
                 logger.warning("consumer.stop() failed", exc_info=True)
+        await self._publisher.close()
 
     async def _on_assigned(self, partitions: list[Any]) -> None:
         # 只记录归属；位点在 poll 前统一初始化。在 rebalance 回调里 seek 会被
@@ -293,7 +314,10 @@ class EventConsumer:
     async def _rewind(self, tp: Any, offset: int) -> None:
         assert self._consumer is not None
         try:
-            await self._consumer.seek(tp, offset)
+            # aiokafka 0.12 的 seek() 是同步方法；兼容可等待实现。
+            moved = self._consumer.seek(tp, offset)
+            if inspect.isawaitable(moved):
+                await moved
         except Exception:  # noqa: BLE001
             logger.warning("seek back to %s@%s failed", tp, offset, exc_info=True)
 
@@ -319,22 +343,30 @@ class EventConsumer:
             await self.stop()
 
     # ---- 单条处理 -------------------------------------------------------
+    def _source(self, message: Any) -> tuple[str, int, int]:
+        topic = getattr(message, "topic", None) or self._topic
+        partition = getattr(message, "partition", 0) or 0
+        return str(topic), int(partition), int(message.offset)
+
     async def _handle(self, message: Any) -> str:
         raw: bytes = message.value or b""
         try:
             envelope = decode_envelope(raw)
         except PayloadError as exc:
+            # 合约校验失败：只保存元数据，不把原始 bytes/文本带进死信。
             await self._dead_letter(
-                event_id=None, reason=type(exc).__name__, raw=raw, detail=str(exc))
+                message, category="contract", error_class=type(exc).__name__,
+                envelope=None, raw=raw, attempts=1)
             return "dead"
 
         for attempt in range(1, self._max_attempts + 1):
             try:
                 return await self._process(envelope, raw)
             except PayloadConflict:
+                # 内容冲突：保存规范化信封，供修复后定向重放（正文由本系统生成过）。
                 await self._dead_letter(
-                    event_id=envelope["event_id"], reason="PayloadConflict", raw=raw,
-                    detail="same event_id with different content")
+                    message, category="conflict", error_class="PayloadConflict",
+                    envelope=envelope, raw=raw, attempts=attempt)
                 return "dead"
             except Exception as exc:  # noqa: BLE001
                 if _is_store_unavailable(exc):
@@ -343,8 +375,9 @@ class EventConsumer:
                 if attempt >= self._max_attempts:
                     logger.exception("giving up on event %s", envelope["event_id"])
                     await self._dead_letter(
-                        event_id=envelope["event_id"], reason=type(exc).__name__, raw=raw,
-                        detail="retries exhausted")
+                        message, category="retry_exhausted",
+                        error_class=type(exc).__name__, envelope=envelope, raw=raw,
+                        attempts=attempt)
                     return "dead"
                 await asyncio.sleep(_backoff_seconds(attempt))
         raise AssertionError("unreachable")
@@ -382,14 +415,42 @@ class EventConsumer:
             return "applied"
 
     async def _dead_letter(
-        self, *, event_id: str | None, reason: str, raw: bytes, detail: str
+        self,
+        message: Any,
+        *,
+        category: str,
+        error_class: str,
+        envelope: dict[str, Any] | None,
+        raw: bytes,
+        attempts: int,
     ) -> None:
-        """永久失败落库：写成功后才允许推进位点。只存脱敏摘要，不留原始正文。"""
+        """先写 DLQ 拿到 ACK，再落台账；两者都成功才允许调用方提交 offset。
+
+        DLQ 不可用时 publish 抛错 → poll_once 退回该条并暂停分区，绝不跳过消息。
+        """
+        source_topic, source_partition, source_offset = self._source(message)
+        failure = build_failure(
+            consumer_id=self._group_id,
+            source_topic=source_topic,
+            source_partition=source_partition,
+            source_offset=source_offset,
+            category=category,
+            error_class=error_class,
+            attempts=attempts,
+            record=raw,
+            envelope=envelope,
+        )
+        await self._publisher.publish(failure)
+
         payload = json.dumps(
             {
-                "detail": detail,
-                "bytes": len(raw),
-                "sha256": content_hash({"raw": raw.decode("utf-8", "replace")}),
+                "failure_id": failure["failure_id"],
+                "error_category": failure["error_category"],
+                "error_class": failure["error_class"],
+                "error_detail": failure["error_detail"],
+                "attempts": failure["attempts"],
+                "record_bytes": failure["record_bytes"],
+                "record_sha256": failure["record_sha256"],
             },
             sort_keys=True,
         )
@@ -398,8 +459,12 @@ class EventConsumer:
                 _DEAD_LETTER,
                 {
                     "consumer": self._group_id,
-                    "event_id": event_id,
-                    "reason": reason,
+                    "event_id": failure["event_id"],
+                    "failure_id": failure["failure_id"],
+                    "source_topic": source_topic,
+                    "source_partition": source_partition,
+                    "source_offset": source_offset,
+                    "reason": error_class,
                     "payload": payload,
                 },
             )
@@ -422,7 +487,8 @@ def build(group: str) -> tuple[EventConsumer, Any]:
     else:  # pragma: no cover - argparse 已限制
         raise SystemExit(f"unknown consumer group: {group}")
     engine, factory = _session_factory(url)
-    consumer = EventConsumer(group_id=group_id, handler=handler, session_factory=factory)
+    consumer = EventConsumer(
+        group_id=group_id, group_key=group, handler=handler, session_factory=factory)
     return consumer, engine
 
 

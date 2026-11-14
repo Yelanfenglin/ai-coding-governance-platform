@@ -55,6 +55,25 @@ class _Session:
         self.rolled_back = True
 
 
+class _Publisher:
+    """DLQ 发布替身：记录顺序，可注入失败。"""
+
+    def __init__(self, fail: BaseException | None = None) -> None:
+        self.published: list[dict] = []
+        self.fail = fail
+        self.closed = False
+        self.order: list[str] = []
+
+    async def publish(self, failure: dict) -> None:
+        if self.fail is not None:
+            raise self.fail
+        self.order.append("dlq")
+        self.published.append(failure)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
 class _Ctx:
     def __init__(self, session: _Session) -> None:
         self.session = session
@@ -92,8 +111,11 @@ class _FakeConsumer:
         self.commits: list[dict] = []
         self.seeks: list[tuple[_TP, int]] = []
         self.listener = None
+        self.topics: list[str] = []
+        self.order: list[str] = []
 
     def subscribe(self, topics, listener=None) -> None:
+        self.topics = list(topics)
         self.listener = listener
 
     async def start(self) -> None:
@@ -115,6 +137,7 @@ class _FakeConsumer:
         return self.batches
 
     async def commit(self, offsets) -> None:
+        self.order.append("commit")
         self.commits.append(offsets)
 
 
@@ -133,19 +156,23 @@ def _consumer(
     handler,
     *,
     tp: _TP | None = None,
-) -> tuple[EventConsumer, _FakeConsumer]:
+    publisher: _Publisher | None = None,
+) -> tuple[EventConsumer, _FakeConsumer, _Publisher]:
     fake = _FakeConsumer(batches)
+    pub = publisher or _Publisher()
     consumer = EventConsumer(
         group_id="lab-ticket-stats-v1",
+        group_key="stats",
         handler=handler,
         session_factory=lambda: _Ctx(session),
         consumer_factory=lambda: fake,
+        dlq_publisher=pub,
         topic="lab.ticket-events.v1",
         worker_id="w",
     )
     if tp is not None:
         consumer._assigned.add(tp)  # 模拟重平衡后已分配
-    return consumer, fake
+    return consumer, fake, pub
 
 
 async def _noop(_session, _envelope) -> None:
@@ -202,7 +229,7 @@ def test_applied_message_commits_offset_after_projection() -> None:
         # 投影写入时，收件记录必须已在同一事务里插入
         seen.append(any("insert into control.processed_events" in sql for sql, _ in s.calls))
 
-    consumer, fake = _consumer(
+    consumer, fake, pub = _consumer(
         session, {tp: [_Msg(1, json.dumps(envelope).encode())]}, handler, tp=tp)
     stats = asyncio.run(consumer.poll_once())
 
@@ -222,7 +249,7 @@ def test_duplicate_message_skips_projection_but_advances_offset() -> None:
     async def handler(_s, env):
         calls.append(env["event_id"])
 
-    consumer, fake = _consumer(
+    consumer, fake, pub = _consumer(
         session, {tp: [_Msg(5, json.dumps(envelope).encode())]}, handler, tp=tp)
     stats = asyncio.run(consumer.poll_once())
 
@@ -240,7 +267,7 @@ def test_same_event_id_different_payload_goes_to_dead_letter() -> None:
     async def handler(_s, env):
         calls.append(env["event_id"])
 
-    consumer, fake = _consumer(
+    consumer, fake, pub = _consumer(
         session, {tp: [_Msg(0, json.dumps(envelope).encode())]}, handler, tp=tp)
     stats = asyncio.run(consumer.poll_once())
 
@@ -257,7 +284,7 @@ def test_same_event_id_different_payload_goes_to_dead_letter() -> None:
 def test_undecodable_message_is_dead_lettered_and_offset_advances() -> None:
     tp = _TP(0)
     session = _Session()
-    consumer, fake = _consumer(session, {tp: [_Msg(0, b"not json")]}, _noop, tp=tp)
+    consumer, fake, pub = _consumer(session, {tp: [_Msg(0, b"not json")]}, _noop, tp=tp)
     stats = asyncio.run(consumer.poll_once())
 
     assert stats["dead"] == 1
@@ -273,7 +300,7 @@ def test_store_unavailable_rewinds_without_committing() -> None:
     tp = _TP(0)
     envelope = _envelope()
     session = _Session(fail_on="insert into control.processed_events", fail_times=99)
-    consumer, fake = _consumer(
+    consumer, fake, pub = _consumer(
         session, {tp: [_Msg(4, json.dumps(envelope).encode())]}, _noop, tp=tp)
     stats = asyncio.run(consumer.poll_once())
 
@@ -291,7 +318,7 @@ def test_transient_error_is_retried_then_applied(monkeypatch) -> None:
         fail_on="insert into control.processed_events", fail_times=1,
         fail_exc=RuntimeError("transient"),
     )
-    consumer, fake = _consumer(
+    consumer, fake, pub = _consumer(
         session, {tp: [_Msg(0, json.dumps(envelope).encode())]}, _noop, tp=tp)
     stats = asyncio.run(consumer.poll_once())
 
@@ -301,7 +328,87 @@ def test_transient_error_is_retried_then_applied(monkeypatch) -> None:
 def test_empty_batch_does_not_commit() -> None:
     tp = _TP(0)
     session = _Session()
-    consumer, fake = _consumer(session, {tp: []}, _noop, tp=tp)
+    consumer, fake, pub = _consumer(session, {tp: []}, _noop, tp=tp)
     stats = asyncio.run(consumer.poll_once())
 
     assert stats["messages"] == 0 and fake.commits == []
+
+
+# ---- K4：DLQ 与重放（顺序、失败语义、正文边界） -------------------------
+
+def test_consumer_subscribes_to_main_and_own_replay_topic() -> None:
+    tp = _TP(0)
+    consumer, fake, _pub = _consumer(_Session(), {tp: []}, _noop, tp=tp)
+    asyncio.run(consumer.start())
+    assert fake.topics == [
+        "lab.ticket-events.v1", "lab.ticket-events.stats.replay.v1"]
+
+
+def test_dead_letter_is_published_before_offset_commit() -> None:
+    """先拿到 DLQ ACK，再提交源 offset（计划 §7.2 的处理顺序）。"""
+    tp = _TP(0)
+    consumer, fake, pub = _consumer(_Session(), {tp: [_Msg(0, b"not json")]}, _noop, tp=tp)
+    fake.order = pub.order
+    asyncio.run(consumer.poll_once())
+    assert pub.order == ["dlq", "commit"]
+
+
+def test_dlq_unavailable_pauses_without_committing() -> None:
+    """DLQ 不可用时暂停分区、退回该条，绝不跳过消息。"""
+    tp = _TP(0)
+    publisher = _Publisher(fail=ConnectionError("dlq down"))
+    consumer, fake, _pub = _consumer(
+        _Session(), {tp: [_Msg(7, b"not json")]}, _noop, tp=tp, publisher=publisher)
+    stats = asyncio.run(consumer.poll_once())
+    assert stats["paused"] == 1
+    assert fake.commits == [] and fake.seeks == [(tp, 7)]
+    assert publisher.published == []
+
+
+def test_contract_failure_dead_letter_has_metadata_only() -> None:
+    tp = _TP(0)
+    raw = b"not json but maybe sensitive prompt text"
+    consumer, _fake, pub = _consumer(_Session(), {tp: [_Msg(3, raw)]}, _noop, tp=tp)
+    asyncio.run(consumer.poll_once())
+
+    failure = pub.published[0]
+    assert failure["error_category"] == "contract"
+    assert failure["event_id"] is None
+    assert failure["source_offset"] == 3
+    assert "envelope" not in failure and "envelope_sha256" not in failure
+    assert failure["record_bytes"] == len(raw)
+    # 原始正文（含任何文本摘要）都不得进入死信
+    assert "sensitive prompt" not in json.dumps(failure, ensure_ascii=False)
+
+
+def test_conflict_dead_letter_carries_replayable_envelope() -> None:
+    tp = _TP(0)
+    envelope = _envelope()
+    session = _Session(fresh=False, existing_hash="0" * 64)
+    consumer, _fake, pub = _consumer(
+        session, {tp: [_Msg(1, json.dumps(envelope).encode())]}, _noop, tp=tp)
+    asyncio.run(consumer.poll_once())
+
+    failure = pub.published[0]
+    assert failure["error_category"] == "conflict"
+    assert failure["envelope"] == envelope
+    assert failure["envelope_sha256"] == content_hash(envelope)
+
+
+def test_rewind_tolerates_synchronous_seek() -> None:
+    """aiokafka 0.12 的 seek() 是同步方法，_rewind 不能无条件 await。"""
+
+    class _SyncSeek(_FakeConsumer):
+        def seek(self, tp, offset: int) -> None:  # 同步实现
+            self.seeks.append((tp, offset))
+
+    tp = _TP(0)
+    fake = _SyncSeek({tp: []})
+    consumer = EventConsumer(
+        group_id="lab-ticket-stats-v1", group_key="stats", handler=_noop,
+        session_factory=lambda: _Ctx(_Session()), consumer_factory=lambda: fake,
+        dlq_publisher=_Publisher(), topic="lab.ticket-events.v1", worker_id="w",
+    )
+    consumer._consumer = fake
+    asyncio.run(consumer._rewind(tp, 3))
+    assert fake.seeks == [(tp, 3)]

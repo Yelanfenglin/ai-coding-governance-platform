@@ -175,7 +175,60 @@ relay 排空 Outbox；先只起活动组 → 活动投影到齐而统计表仍�
 > （`control`）仍停在 `0010`；重建演示栈前先跑 `alembic upgrade head`，否则
 > `/event-stats`、`/activity` 会因 `control_lab` 不存在而 500。
 
+## K4：死信（DLQ）、背压与定向重放
+
+**错误分类与顺序**
+
+- 合约失败 / 内容冲突 / 重试用尽 → 写本组 DLQ（`lab.ticket-events.{stats,activity}.dlq.v1`，
+  1 分区、14 天）；**先 `send_and_wait` 拿到 ACK，再提交源 offset**。
+- DLQ 不可用时 `publish` 抛错 → 分区退回该条并暂停，绝不跳过消息。
+- PG/网络整体不可用仍走「不推进位点 + 退避」，不会批量塞死信。
+- DLQ 发布与 offset 提交不是原子操作：两步之间崩溃会重复写死信，`failure_id`
+  （由 消费组 + 源 topic/partition/offset 生成 UUIDv5）让重放工具能去重。
+
+**死信正文（`app/kafka/dlq.py`）**
+
+- 固定字段：`failure_id`、`failed_consumer`、`source_*`、`event_id`（可为空）、
+  `error_category`（contract/conflict/retry_exhausted）、`error_class`、`attempts`、
+  首次/最后失败时间、`record_bytes`、`record_sha256`。
+- **只有通过合约校验的信封才随死信保存**（附 `envelope_sha256`）；非法 JSON、未知
+  `schema_version`、超限等只存元数据，不带原始 bytes/文本摘要。
+- 错误详情只用固定文案，不复用可能含正文的异常信息。
+
+**定向重放（`app/kafka/replay.py`）**
+
+```bash
+# 默认 dry-run：只报告将要重放什么
+docker exec governance-kafka-lab-control-api-1 python -m app.kafka.replay --group stats
+
+# 真正执行：只写本组 replay Topic，绝不回灌主 Topic
+docker exec governance-kafka-lab-control-api-1 python -m app.kafka.replay \
+  --group stats --failure-id <id> --execute
+```
+
+- 选择维度：`--failure-id`、`--event-id`、`--source-offset topic:partition:offset`、`--limit`；
+  按 `failure_id` 去重。
+- 有信封：校验 `envelope_sha256` 与 `event_id`，正文原样保留（改正文的重放会被拒）。
+- 只有元数据：按原位置重读源记录，核对 `record_sha256` 并重新过合约校验；源记录已被
+  保留策略清除则**明确失败**。
+- 写入本组 replay Topic 时带 `replay_id`/`failure_id`/`original-*` headers；消费组同时
+  订阅「主 Topic + 本组 replay Topic」，已成功处理的事件按 `processed_events` no-op。
+
+**背压（计划 §6.3 初始值）**：`max_poll_records=30`、`fetch_max_bytes=4MiB`、
+`max_partition_fetch_bytes=1MiB`、`max_poll_interval_ms=300000`、`session_timeout_ms=10000`、
+`heartbeat_interval_ms=3000`、`rebalance_timeout_ms=30000`。心跳时限、poll 时限与退出预算
+分开配置，不用同一个数字。
+
+**迁移 `0013_kafka_dead_letters`**：台账补 `failure_id`/`source_*` 列与
+`(consumer_id, failure_id)` 唯一索引，重复死信在库里也只留一行。
+
+K4 实测 `scripts/verify_kafka_k4.py` **15/15**（真实 PG + Kafka + 常驻消费者）：
+合约坏消息被两组各自写 DLQ 且**不含原始正文**；冲突死信带可重放信封；毒消息不阻塞分区；
+dry-run 不写 replay Topic；只重放统计组可补齐而活动组不重复接收；重复重放 no-op；
+篡改正文与合约不通过的坏消息都被拒绝；消费组确实订阅了本组 replay Topic，
+DLQ 为 1 分区 / 14 天保留。
+
 ## 下一步
 
-K4：分区背压、DLQ topic + 定向 replay（把 `consumer_dead_letters` 换成
-`*.dlq.v1` / `*.replay.v1`，写 DLQ 拿到 ACK 后才推进源 offset）。
+K5：指标与故障矩阵（outbox 年龄、两组 lag、DLQ 进入量、重平衡次数），以及
+「一组停机 → 积压 → 追平」的负载实验。
