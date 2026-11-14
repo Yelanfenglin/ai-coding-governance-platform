@@ -12,6 +12,8 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .kafka.outbox import enqueue_integration_event
+
 #: A0a 最小合法流转表；终态没有出边。方案只约束「非法流转 409」，这里显式白名单。
 TICKET_TRANSITIONS: dict[str, frozenset[str]] = {
     "QUEUED": frozenset({"DISPATCHING", "CANCELLING", "BLOCKED", "FAILED"}),
@@ -115,5 +117,15 @@ async def append_ticket_event(
             "payload": json.dumps(payload, ensure_ascii=False),
             "content": content_class,
         },
+    )
+    # K1：受支持的工单事件在同一事务里写 domain_events + outbox_events。
+    # 去重命中时已在上面提前返回，不会重复入队。
+    await enqueue_integration_event(
+        session,
+        team_id=team_id,
+        ticket_id=ticket_id,
+        ticket_sequence=sequence,
+        event_type=event_type,
+        payload=payload,
     )
     return sequence

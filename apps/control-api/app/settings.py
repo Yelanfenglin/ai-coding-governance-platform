@@ -42,6 +42,12 @@ class Settings(BaseSettings):
     max_artifact_bytes: int = 2_000_000
     # 工件保留期（天）：到期由 `python -m app.artifact_retention --once` 清理文件内容。
     artifact_retention_days: int = 30
+    # Kafka 集成事件（K1）：普通部署默认关闭；仅独立实验栈显式开启。
+    # 开启后，受支持的工单事件在同一 PG 事务里写 domain_events + outbox_events。
+    kafka_events_enabled: bool = False
+    kafka_topic: str = "lab.ticket-events.v1"
+    # outbox_events.destination 的规范值；Relay 只发布该 destination。
+    kafka_destination: str = "kafka.ticket-events.v1"
 
 
 settings = Settings()

@@ -135,6 +135,14 @@ jobs:
         env:
           PGPASSWORD: ci
         run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/verify_schema_0009.sql
+      - name: Apply 0011 Kafka outbox claim indexes
+        env:
+          PGPASSWORD: ci
+        run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/schema-0011-kafka-outbox.sql
+      - name: Assert 0011 Kafka outbox claim indexes
+        env:
+          PGPASSWORD: ci
+        run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/verify_schema_0011.sql
       - name: Assert protocol version sync (N-1 compatibility)
         run: python scripts/check_protocol_sync.py
       - name: Assert role-table grants matrix

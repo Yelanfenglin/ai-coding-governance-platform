@@ -82,7 +82,30 @@ python scripts/verify_kafka_k0.py --bootstrap 127.0.0.1:19092
   需 `export MSYS_NO_PATHCONV=1`。
 - 单节点 KRaft、`replication.factor=1`；`acks=all` 在本栈不代表跨节点容灾。
 
+## K1：同事务集成事件与 Outbox
+
+- 开关：`CONTROL_KAFKA_EVENTS_ENABLED`（settings 统一 `CONTROL_` 前缀；默认 false）。
+  实验栈 compose 已设为 true。
+- 接入点：`append_ticket_event` 在写入 `ticket_events` 后，对受支持类型调用
+  `app.kafka.outbox.enqueue_integration_event`，在同一 PG 事务写 `domain_events` +
+  `outbox_events`（destination `kafka.ticket-events.v1`）。
+- `event_id` 是 UUIDv5（`team+ticket+ticket_sequence+event_type`），两张表
+  `on conflict do nothing`，ack 重投/重放不会产生重复事件或 Outbox。
+- 契约：`app/kafka/contracts.py` 只放行 UUID/序号/状态/布尔/短串；`reason` 自由文本、
+  Prompt、Diff、工具输出、绝对路径一律不进消息；信封上限 32 KiB。
+- 迁移 `0011_kafka_outbox`：Outbox 认领索引（供 K2 Relay）。
+
+```bash
+# 重建实验 API 并跑 K1 真实验证（HTTP 建单 -> Outbox；回滚无残留；重复入队幂等）
+docker compose -p governance-kafka-lab -f infra/kafka/compose.yaml build control-api
+docker compose -p governance-kafka-lab -f infra/kafka/compose.yaml up -d control-api
+python scripts/verify_kafka_k1.py --base-url http://127.0.0.1:18090
+```
+
+K1 实测：6/6（`ticket.created` 写 domain/outbox；payload 不含 prompt；rollback 三表无
+残留；重复入队同一 event_id 且各 1 行）。control-api 单测 218 passed。
+
 ## 下一步
 
-K1：在 `append_ticket_event` 附近同事务写 `domain_events + outbox_events`，
-`KAFKA_EVENTS_ENABLED` 默认 false；本实验栈届时需 `--build` 重建 control-api 镜像。
+K2：Relay 认领/发送/确认/租约回收（`app/kafka/relay.py`），Broker 地址
+`CONTROL_KAFKA_BOOTSTRAP_SERVERS`（默认 `127.0.0.1:19092`）。

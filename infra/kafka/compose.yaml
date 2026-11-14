@@ -97,7 +97,9 @@ services:
       CONTROL_PORT: "8090"
       # 隔离实验栈显式豁免占位密钥/口令检查；生产默认 false。
       CONTROL_ALLOW_INSECURE_DEFAULTS: "true"
-      KAFKA_EVENTS_ENABLED: "false"
+      # 实验栈显式开启集成事件与 Outbox（普通部署默认 false）。
+      # 注意：settings 统一用 CONTROL_ 前缀。
+      CONTROL_KAFKA_EVENTS_ENABLED: "true"
     ports:
       - "127.0.0.1:18090:8090"
     networks: [kafka-lab]
