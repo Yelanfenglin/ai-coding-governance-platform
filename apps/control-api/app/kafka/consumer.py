@@ -23,7 +23,6 @@ import json
 import logging
 import signal
 import sys
-import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -32,12 +31,7 @@ from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from ..settings import settings
-from .contracts import (
-    MAX_ENVELOPE_BYTES,
-    SCHEMA_VERSION,
-    SUPPORTED_EVENT_TYPES,
-    content_hash,
-)
+from .contracts import MAX_ENVELOPE_BYTES, ContractError, content_hash, validate_envelope
 from .dlq import DlqPublisher, build_failure, dlq_topic, replay_topic
 from .projections import apply_ticket_activity, apply_ticket_stats
 
@@ -82,18 +76,6 @@ set reason = excluded.reason, payload = excluded.payload
 """
 )
 
-_REQUIRED_FIELDS = (
-    "event_id",
-    "schema_version",
-    "event_type",
-    "occurred_at",
-    "team_id",
-    "aggregate_type",
-    "aggregate_id",
-    "ticket_sequence",
-)
-
-
 class PayloadError(ValueError):
     """消息不满足合约；不可重试，直接进死信。"""
 
@@ -103,7 +85,11 @@ class PayloadConflict(ValueError):
 
 
 def decode_envelope(raw: bytes) -> dict[str, Any]:
-    """解码并校验信封；失败抛 `PayloadError`（永久错误）。"""
+    """解码并做**严格**合约校验；失败抛 `PayloadError`（永久错误）。
+
+    校验规则集中在 `contracts.validate_envelope`：未知根字段、未知 payload 字段、
+    非法 timestamp 都会被拒绝，避免把可能夹带正文的扩展字段写进死信。
+    """
     if not raw:
         raise PayloadError("empty message")
     if len(raw) > MAX_ENVELOPE_BYTES:
@@ -112,27 +98,10 @@ def decode_envelope(raw: bytes) -> dict[str, Any]:
         envelope = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PayloadError("message is not valid UTF-8 JSON") from exc
-    if not isinstance(envelope, dict):
-        raise PayloadError("message is not a JSON object")
-
-    missing = [name for name in _REQUIRED_FIELDS if envelope.get(name) in (None, "")]
-    if missing:
-        raise PayloadError(f"missing fields: {','.join(missing)}")
     try:
-        if int(envelope["schema_version"]) != SCHEMA_VERSION:
-            raise PayloadError(f"unsupported schema_version {envelope['schema_version']}")
-    except (TypeError, ValueError) as exc:
-        raise PayloadError("schema_version must be an integer") from exc
-    if envelope["event_type"] not in SUPPORTED_EVENT_TYPES:
-        raise PayloadError(f"unsupported event_type {envelope['event_type']}")
-    if envelope["aggregate_type"] != "ticket":
-        raise PayloadError(f"unsupported aggregate_type {envelope['aggregate_type']}")
-    for name in ("event_id", "team_id", "aggregate_id"):
-        try:
-            uuid.UUID(str(envelope[name]))
-        except (TypeError, ValueError) as exc:
-            raise PayloadError(f"{name} must be a UUID") from exc
-    return envelope
+        return validate_envelope(envelope)
+    except ContractError as exc:
+        raise PayloadError(str(exc)) from exc
 
 
 def _is_store_unavailable(exc: BaseException) -> bool:
@@ -265,24 +234,32 @@ class EventConsumer:
             await self._ensure_positions(consumer)
             stats["paused"] = 1
             return stats
+        paused: list[tuple[Any, int]] = []
         for tp, messages in batches.items():
             if not messages:
                 continue
             last_offset: int | None = None
+            failed_at: int | None = None
             for message in messages:
                 stats["messages"] += 1
                 try:
                     outcome = await self._handle(message)
-                except Exception:  # noqa: BLE001 - 存储不可用：退回该条，等恢复后重放
+                except Exception:  # noqa: BLE001 - DLQ/存储不可用：只暂停这个分区
                     stats["paused"] = 1
-                    await self._rewind(tp, message.offset)
-                    return stats
+                    failed_at = message.offset
+                    break
                 stats[outcome] += 1
                 last_offset = message.offset
             if last_offset is not None and tp in self._assigned:
                 # PG 事务已提交，才前进位点；分区连续处理，commit 到 last+1。
                 await self._commit(consumer, tp, last_offset + 1)
                 stats["committed"] += 1
+            if failed_at is not None:
+                paused.append((tp, failed_at))
+            # 其他分区继续处理：getmany 已经推进了所有返回分区的本地 position，
+            # 早退会把这些批次整批丢掉（它们既没处理也没提交）。
+        for tp, offset in paused:
+            await self._rewind(tp, offset)
         return stats
 
     async def _ensure_positions(self, consumer: Any) -> int:

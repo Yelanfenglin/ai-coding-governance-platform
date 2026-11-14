@@ -158,6 +158,78 @@ def _filter_payload(event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
     return filtered
 
 
+#: 信封允许的根字段（消费侧严格校验：多一个字段就拒绝，避免敏感扩展进入死信）。
+_ENVELOPE_KEYS = frozenset(
+    {
+        "event_id",
+        "schema_version",
+        "event_type",
+        "occurred_at",
+        "team_id",
+        "aggregate_type",
+        "aggregate_id",
+        "ticket_sequence",
+        "payload",
+    }
+)
+
+
+def validate_payload(event_type: str, payload: Any) -> dict[str, Any]:
+    """消费侧严格校验业务字段：未知字段直接拒绝（生产侧是丢弃）。"""
+    if not isinstance(payload, dict):
+        raise ContractError(f"{event_type}.payload must be an object")
+    unknown = sorted(set(payload) - _ALLOWED_KEYS)
+    if unknown:
+        raise ContractError(f"{event_type}.payload has unknown fields: {','.join(unknown)}")
+    return _filter_payload(event_type, payload)
+
+
+def validate_envelope(envelope: Any) -> dict[str, Any]:
+    """校验从 Kafka 读回的信封；任何未约定字段/类型都判合约错误。
+
+    消费端不"尽量接受"：未知根字段或未知 payload 字段都可能是把 Prompt/Diff
+    之类的正文夹带进死信，直接拒绝并只保留失败元数据。
+    """
+    if not isinstance(envelope, dict):
+        raise ContractError("envelope must be a JSON object")
+    unknown = sorted(set(envelope) - _ENVELOPE_KEYS)
+    if unknown:
+        raise ContractError(f"envelope has unknown fields: {','.join(unknown)}")
+    for name in ("event_id", "event_type", "occurred_at", "team_id",
+                 "aggregate_type", "aggregate_id"):
+        value = envelope.get(name)
+        if not isinstance(value, str) or not value:
+            raise ContractError(f"envelope.{name} must be a non-empty string")
+    if envelope["aggregate_type"] != "ticket":
+        raise ContractError(f"unsupported aggregate_type {envelope['aggregate_type']}")
+
+    version = envelope.get("schema_version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise ContractError("envelope.schema_version must be an integer")
+    if version != SCHEMA_VERSION:
+        raise ContractError(f"unsupported schema_version {version}")
+    if envelope["event_type"] not in SUPPORTED_EVENT_TYPES:
+        raise ContractError(f"unsupported event_type {envelope['event_type']}")
+
+    for name in ("event_id", "team_id", "aggregate_id"):
+        try:
+            uuid.UUID(envelope[name])
+        except ValueError as exc:
+            raise ContractError(f"envelope.{name} must be a UUID") from exc
+
+    sequence = envelope.get("ticket_sequence")
+    if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
+        raise ContractError("envelope.ticket_sequence must be a non-negative integer")
+
+    try:
+        datetime.fromisoformat(envelope["occurred_at"].replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ContractError("envelope.occurred_at must be ISO-8601") from exc
+
+    validate_payload(envelope["event_type"], envelope.get("payload"))
+    return envelope
+
+
 def build_envelope(
     *,
     team_id: object,

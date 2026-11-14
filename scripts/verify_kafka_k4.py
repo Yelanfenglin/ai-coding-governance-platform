@@ -267,6 +267,38 @@ async def main_async() -> int:
               and (conflict_record.get("envelope") or {}).get("event_id") == stored["event_id"],
               json.dumps(conflict_record, ensure_ascii=False)[:300])
 
+        # ---- 2b. 同一 event_id 的第二份冲突副本（不同 offset）必须能共存 ----
+        _produce(args, conflict_raw.decode(), key=f"{team}:{first}")
+        ledger_copies = _wait(
+            lambda: _psql(args, (
+                "select count(*) from control_lab.consumer_dead_letters "
+                f"where consumer_id='{STATS_GROUP}' "
+                f"  and event_id='{stored['event_id']}'")),
+            lambda v: v == "2")
+        dlq_copies = _wait(
+            lambda: [r for r in _dlq_records(args, STATS_DLQ)
+                     if r.get("record_sha256") == conflict_sha],
+            lambda v: len(v) >= 2)
+        check("a second conflict copy at a new offset is kept separate",
+              ledger_copies == "2" and len(dlq_copies or []) >= 2,
+              f"ledger={ledger_copies} dlq={len(dlq_copies or [])}")
+
+        # ---- 2c. 夹带敏感扩展字段的信封只能留元数据 ----
+        smuggled = dict(stored, prompt="k4-leak-canary-" + suffix)
+        smuggled_raw = json.dumps(smuggled, sort_keys=True, separators=(",", ":")).encode()
+        smuggled_sha = hashlib.sha256(smuggled_raw).hexdigest()
+        _produce(args, smuggled_raw.decode(), key=f"{team}:{first}")
+        smuggled_dlq = _wait(
+            lambda: [r for r in _dlq_records(args, STATS_DLQ)
+                     if r.get("record_sha256") == smuggled_sha],
+            lambda v: bool(v))
+        smuggled_record = (smuggled_dlq or [{}])[0]
+        check("envelope with extra sensitive fields keeps metadata only",
+              smuggled_record.get("error_category") == "contract"
+              and "envelope" not in smuggled_record
+              and f"k4-leak-canary-{suffix}" not in json.dumps(smuggled_record),
+              json.dumps(smuggled_record, ensure_ascii=False)[:300])
+
         # ---- 3. 毒消息不阻塞分区 ----
         create_ticket()
         blocked = _wait(stats_total, lambda v: v == "3")

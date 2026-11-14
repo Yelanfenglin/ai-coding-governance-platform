@@ -159,6 +159,14 @@ jobs:
         env:
           PGPASSWORD: ci
         run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/verify_schema_0013.sql
+      - name: Apply 0014 drop stale dead-letter unique constraint
+        env:
+          PGPASSWORD: ci
+        run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/schema-0014-kafka-dead-letter-constraint.sql
+      - name: Assert 0014 multi-failure dead letters coexist
+        env:
+          PGPASSWORD: ci
+        run: psql -h 127.0.0.1 -U postgres -d control_ci -v ON_ERROR_STOP=1 -f infra/control/verify_schema_0014.sql
       - name: Assert protocol version sync (N-1 compatibility)
         run: python scripts/check_protocol_sync.py
       - name: Assert role-table grants matrix

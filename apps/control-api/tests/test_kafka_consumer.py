@@ -193,11 +193,16 @@ def _offset(fake: _FakeConsumer, tp: _TP) -> int:
         (b"", "empty"),
         (b"not json", "not valid UTF-8 JSON"),
         (b"[]", "object"),
-        (json.dumps({"event_id": str(uuid4())}).encode(), "missing"),
+        (json.dumps({"event_id": str(uuid4())}).encode(), "event_type"),
         (json.dumps({**_envelope(), "schema_version": 99}).encode(), "schema_version"),
         (json.dumps({**_envelope(), "event_type": "ticket.unknown"}).encode(), "event_type"),
         (json.dumps({**_envelope(), "aggregate_type": "project"}).encode(), "aggregate_type"),
         (json.dumps({**_envelope(), "event_id": "/home/private.key"}).encode(), "UUID"),
+        (json.dumps({**_envelope(), "prompt": "sensitive"}).encode(), "unknown fields"),
+        (json.dumps({**_envelope(), "payload": {"prompt": "sensitive"}}).encode(),
+         "unknown fields"),
+        (json.dumps({**_envelope(), "occurred_at": "not-a-time"}).encode(), "ISO-8601"),
+        (json.dumps({**_envelope(), "ticket_sequence": "3"}).encode(), "ticket_sequence"),
     ],
 )
 def test_decode_envelope_rejects_bad_messages(raw: bytes, reason: str) -> None:
@@ -412,3 +417,40 @@ def test_rewind_tolerates_synchronous_seek() -> None:
     consumer._consumer = fake
     asyncio.run(consumer._rewind(tp, 3))
     assert fake.seeks == [(tp, 3)]
+
+
+def test_extra_fields_are_dead_lettered_without_body() -> None:
+    """未知根字段可能夹带 Prompt/Diff：按合约拒绝，只留元数据。"""
+    tp = _TP(0)
+    tampered = {**_envelope(), "prompt": "sensitive prompt", "diff": "--- a/secret"}
+    raw = json.dumps(tampered).encode()
+    consumer, _fake, pub = _consumer(_Session(), {tp: [_Msg(0, raw)]}, _noop, tp=tp)
+    asyncio.run(consumer.poll_once())
+
+    failure = pub.published[0]
+    assert failure["error_category"] == "contract"
+    assert "envelope" not in failure
+    assert "sensitive prompt" not in json.dumps(failure, ensure_ascii=False)
+
+
+def test_failure_in_one_partition_does_not_drop_other_batches() -> None:
+    """getmany 已推进所有分区 position；失败分区只回退自己，其他分区必须照常处理。"""
+    bad_tp, good_tp = _TP(0), _TP(1)
+    envelope = _envelope()
+    batches = {
+        bad_tp: [_Msg(0, b"not json")],
+        good_tp: [_Msg(0, json.dumps(envelope).encode())],
+    }
+    publisher = _Publisher(fail=ConnectionError("dlq down"))
+    consumer, fake, _pub = _consumer(
+        _Session(), batches, _noop, tp=bad_tp, publisher=publisher)
+    consumer._assigned.add(good_tp)
+    stats = asyncio.run(consumer.poll_once())
+
+    assert stats["paused"] == 1
+    # 坏分区回退到失败位置，且未提交
+    assert fake.seeks == [(bad_tp, 0)]
+    # 另一个分区照常处理并提交到 1
+    assert stats["applied"] == 1
+    assert fake.commits and fake.commits[0][good_tp] == 1
+    assert bad_tp not in fake.commits[0]

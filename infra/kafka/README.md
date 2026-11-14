@@ -228,6 +228,19 @@ dry-run 不写 replay Topic；只重放统计组可补齐而活动组不重复�
 篡改正文与合约不通过的坏消息都被拒绝；消费组确实订阅了本组 replay Topic，
 DLQ 为 1 分区 / 14 天保留。
 
+**K4 复验后的三处修复**
+
+1. `poll_once` 在某个分区失败时只回退该分区并 `return`，而 `getmany` 已经推进了**所有**
+   返回分区的本地 position → 其他分区的整批消息被丢弃。改为记录失败分区、继续处理其余
+   分区、最后统一回退失败分区（其他分区照常提交）。
+2. 0012 建表时的 `unique (consumer_id, event_id)` 与 K4 的「一条源记录一条死信」冲突：
+   同一 event_id 的第二份冲突副本（不同 offset）插入失败 → 消费端反复重拉。迁移
+   `0014_kafka_dlq_constraint` 删除旧约束，幂等仍由 `(consumer_id, failure_id)` 唯一索引保证。
+3. `decode_envelope` 只查必填字段与类型，不拒绝未知根字段/未知 payload 字段，夹带
+   Prompt/Diff 的信封会被当成「内容冲突」把整份正文写进 DLQ。改为统一走
+   `contracts.validate_envelope`：未知字段、非法 timestamp、类型不符一律判合约错误，
+   死信只留元数据。
+
 ## 下一步
 
 K5：指标与故障矩阵（outbox 年龄、两组 lag、DLQ 进入量、重平衡次数），以及
