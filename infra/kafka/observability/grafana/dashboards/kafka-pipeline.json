@@ -77,7 +77,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(kafka_events_handled_total{outcome=\"duplicate\"}[5m])) / clamp_min(sum(rate(kafka_events_handled_total[5m])), 1)",
+          "expr": "sum(rate(kafka_events_handled_total{outcome=\"duplicate\"}[5m])) / clamp_min(sum(rate(kafka_events_handled_total[5m])), 1e-9)",
           "legendFormat": "duplicate ratio",
           "datasource": {
             "type": "prometheus",

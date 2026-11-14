@@ -16,6 +16,7 @@ import argparse
 import http.cookiejar
 import json
 import subprocess
+import threading
 import time
 import uuid
 from urllib import error, request
@@ -88,6 +89,82 @@ def _applied(args, service: str, port: int) -> int:
             except (IndexError, ValueError):
                 continue
     return total
+
+
+def _memory_mib(text: str) -> float:
+    """`docker stats` 的 `168.4MiB / 7.6GiB` 取左半部分并换算成 MiB。"""
+    value = text.split("/")[0].strip()
+    for unit, factor in (("GiB", 1024.0), ("MiB", 1.0), ("KiB", 1 / 1024)):
+        if value.endswith(unit):
+            try:
+                return round(float(value[: -len(unit)]) * factor, 1)
+            except ValueError:
+                return 0.0
+    return 0.0
+
+
+class _PeakSampler:
+    """负载期间的周期采样：只做前后两次快照无法支撑「峰值」的说法。"""
+
+    def __init__(self, interval: float = 3.0) -> None:
+        self._interval = interval
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._samples = 0
+        self._peak: dict[str, dict[str, float]] = {}
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="stats-sampler", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            for row in _resources():
+                try:
+                    cpu = float(row["cpu_percent"].rstrip("%") or 0)
+                except ValueError:
+                    cpu = 0.0
+                entry = self._peak.setdefault(
+                    row["container"], {"cpu_percent": 0.0, "memory_mib": 0.0})
+                entry["cpu_percent"] = max(entry["cpu_percent"], cpu)
+                entry["memory_mib"] = max(entry["memory_mib"], _memory_mib(row["memory"]))
+            self._samples += 1
+            self._stop.wait(self._interval)
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=20)
+
+    def result(self) -> dict:
+        return {"samples": self._samples, "interval_seconds": self._interval,
+                "peak": self._peak}
+
+
+def _settle_state(args, team: str) -> dict:
+    """用 PG 单条语句判断是否追平（比启动 metrics CLI 快一个数量级）。"""
+    values = _psql(args, (
+        "select "
+        "(select count(*) from control.domain_events "
+        f"  where team_id='{team}') "
+        "- (select count(*) from control.processed_events p "
+        f"   where p.consumer_id='{STATS_GROUP}' and p.event_id in "
+        f"     (select event_id from control.domain_events where team_id='{team}')), "
+        "(select count(*) from control.domain_events "
+        f"  where team_id='{team}') "
+        "- (select count(*) from control.processed_events p "
+        f"   where p.consumer_id='{ACTIVITY_GROUP}' and p.event_id in "
+        f"     (select event_id from control.domain_events where team_id='{team}')), "
+        "(select count(*) from control.outbox_events "
+        f"  where team_id='{team}' and state in ('pending','processing'))"
+    )).split("|")
+    stats_pending, activity_pending, outbox_pending = (int(v) for v in values)
+    return {
+        "stats_pending": stats_pending,
+        "activity_pending": activity_pending,
+        "outbox_pending": outbox_pending,
+        "pending": stats_pending + activity_pending + outbox_pending,
+    }
 
 
 def _resources() -> list[dict]:
@@ -188,12 +265,15 @@ def main() -> int:
         _wait(lambda: _metrics(args), lambda r: _lag(r, STATS_GROUP) == 0, timeout=60)
 
         before = _resources()
-        # 同一时间窗口内的真实消费速率：生产开始/结束各抓一次进程内 applied 计数。
+        # 速率与尾部耗时共用同一基准：t0 在生产前、t1 在最后一条之后立刻记录，
+        # 采样（两次 docker exec）在 t1 之后进行，其滞后单独上报。
         stats_applied_before = _applied(args, "consumer-stats", 9102)
         activity_applied_before = _applied(args, "consumer-activity", 9103)
+        sampler = _PeakSampler()
+        sampler.start()
         interval = 1.0 / args.rate
-        started = time.time()
         failures = 0
+        t0 = time.time()
         for _ in range(args.tickets):
             tick = time.time()
             code, created = send_http(
@@ -207,10 +287,16 @@ def main() -> int:
             elapsed = time.time() - tick
             if elapsed < interval:
                 time.sleep(interval - elapsed)
-        produce_seconds = round(time.time() - started, 2)
+        t1 = time.time()
+        stats_after = _applied(args, "consumer-stats", 9102)
+        activity_after = _applied(args, "consumer-activity", 9103)
+        counter_lag = round(time.time() - t1, 2)
+        sampler.stop()
+        peaks = sampler.result()
+        produce_seconds = round(t1 - t0, 2)
         achieved = round(args.tickets / produce_seconds, 1) if produce_seconds else 0.0
-        stats_delta = _applied(args, "consumer-stats", 9102) - stats_applied_before
-        activity_delta = _applied(args, "consumer-activity", 9103) - activity_applied_before
+        stats_delta = stats_after - stats_applied_before
+        activity_delta = activity_after - activity_applied_before
         summary["produce_seconds"] = produce_seconds
         summary["achieved_rate"] = achieved
         summary["http_failures"] = failures
@@ -218,6 +304,8 @@ def main() -> int:
         summary["consumer_events_per_second"] = (
             round(min(stats_delta, activity_delta) / produce_seconds, 1)
             if produce_seconds else 0.0)
+        summary["counter_sample_lag_seconds"] = counter_lag
+        summary["resources_peak_during_load"] = peaks
 
         # 同一快照里取「已生产/已处理」，避免像 lag 那样两次采样的时间差。
         counts = _psql(args, (
@@ -241,16 +329,23 @@ def main() -> int:
                   f"where team_id='{team}'")) == str(args.tickets),
               f"failures={failures} seconds={produce_seconds}")
 
-        # ---- 追平 ----
-        drain_started = time.time()
-        final = _wait(lambda: _metrics(args),
-                      lambda r: _lag(r, STATS_GROUP) == 0 and _lag(r, ACTIVITY_GROUP) == 0
-                      and r["outbox"]["backlog"] == 0, timeout=300)
-        drain_seconds = round(time.time() - drain_started, 1)
-        # 尾部追平时间只表示「最后一条事件到 lag 归零」，不折算吞吐：
-        # 消费者在生产期间一直在跑，用总条数除这段时间会严重高估。
-        summary["tail_drain_seconds"] = drain_seconds
+        # ---- 追平：从 t1 起算，用 PG 快速判定（metrics CLI 起进程就要 1.5s，会把耗时算进去）----
+        tail_poll = 0.2
+        settled = _settle_state(args, team)
+        deadline = time.time() + 180
+        while settled["pending"] > 0 and time.time() < deadline:
+            time.sleep(tail_poll)
+            settled = _settle_state(args, team)
+        tail_seconds = round(time.time() - t1, 2)
+        summary["tail_drain_seconds"] = tail_seconds
+        # 精度：一次轮询间隔 + 单次 psql 往返（约 0.2s）
+        summary["tail_drain_accuracy_seconds"] = round(tail_poll + 0.2, 2)
         check("both groups drained the backlog",
+              settled["pending"] == 0, json.dumps(settled, ensure_ascii=False))
+
+        # 下面这次 metrics 只用于 lag/对账/死信断言，不参与任何计时。
+        final = _metrics(args)
+        check("lag is zero for both groups",
               _lag(final, STATS_GROUP) == 0 and _lag(final, ACTIVITY_GROUP) == 0
               and final["outbox"]["backlog"] == 0,
               json.dumps({"stats": _lag(final, STATS_GROUP),
