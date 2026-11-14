@@ -1,17 +1,35 @@
 # 抓三个 worker 的 /metrics（同一 compose 网络内）。
+#
+# 用 DNS SD 而不是静态 target：`consumer-stats` 扩到 N 个副本时，服务名会解析出多个
+# A 记录，Prometheus 会为每个副本建一个 target。指标是**每进程**计数，静态单 target
+# 只能看到其中一个副本，扩容后的处理量/耗时/重平衡都会漏算。看板按 group 聚合。
 global:
   scrape_interval: 5s
   evaluation_interval: 5s
 
 scrape_configs:
   - job_name: kafka-pipeline
-    static_configs:
-      - targets: ["relay:9101"]
-        labels:
-          role: relay
-      - targets: ["consumer-stats:9102"]
-        labels:
-          role: consumer-stats
-      - targets: ["consumer-activity:9103"]
-        labels:
-          role: consumer-activity
+    dns_sd_configs:
+      - names: ["relay"]
+        type: A
+        port: 9101
+      - names: ["consumer-stats"]
+        type: A
+        port: 9102
+      - names: ["consumer-activity"]
+        type: A
+        port: 9103
+    relabel_configs:
+      # 角色由端口判定，不依赖 DNS SD 的元标签名称。
+      - source_labels: [__address__]
+        regex: ".*:9101"
+        target_label: role
+        replacement: relay
+      - source_labels: [__address__]
+        regex: ".*:9102"
+        target_label: role
+        replacement: consumer-stats
+      - source_labels: [__address__]
+        regex: ".*:9103"
+        target_label: role
+        replacement: consumer-activity

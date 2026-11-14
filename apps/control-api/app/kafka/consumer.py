@@ -147,6 +147,8 @@ class EventConsumer:
         self._worker_id = worker_id or group_id
         self._max_records = int(max_records or settings.kafka_consumer_max_poll_records)
         self._max_attempts = max(1, int(max_attempts))
+        # 故障注入：仅测试用，默认 0。
+        self._handler_delay = max(0, int(settings.kafka_consumer_handler_delay_ms)) / 1000
         self._consumer: Any | None = None
         self._assigned: set[Any] = set()
         # 预置 0：没流量时面板也显示 0，而不是 No data。
@@ -345,6 +347,9 @@ class EventConsumer:
         return str(topic), int(partition), int(message.offset)
 
     async def _handle(self, message: Any) -> str:
+        if self._handler_delay:
+            # 让「正在处理」的窗口足够长，故障注入测试才能稳定命中（默认无延迟）。
+            await asyncio.sleep(self._handler_delay)
         raw: bytes = message.value or b""
         try:
             envelope = decode_envelope(raw)

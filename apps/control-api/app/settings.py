@@ -86,6 +86,9 @@ class Settings(BaseSettings):
     kafka_replay_idle_seconds: float = 3.0
     # K5：进程内 Prometheus 指标端点端口（0 = 关闭）。每个 worker 一个端口。
     kafka_metrics_port: int = 0
+    # 仅用于故障注入测试：每条消息处理前人为延迟，制造稳定的「处理中」窗口。
+    # 默认 0，生产行为不受影响。
+    kafka_consumer_handler_delay_ms: int = 0
 
 
 settings = Settings()

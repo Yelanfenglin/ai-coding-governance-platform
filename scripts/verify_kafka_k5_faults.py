@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import http.cookiejar
 import json
+import os
 import subprocess
 import time
 import uuid
@@ -44,10 +45,19 @@ def _wipe(args, statements: list[str]) -> None:
         )
 
 
+#: 故障注入延迟（毫秒）：让「正在处理」的窗口足够长，kill 才能稳定命中。
+_DELAY_ENV: dict[str, str] = {"KAFKA_HANDLER_DELAY_MS": "0"}
+
+
+def _set_delay(ms: int) -> None:
+    _DELAY_ENV["KAFKA_HANDLER_DELAY_MS"] = str(ms)
+
+
 def _compose(args, *extra: str) -> subprocess.CompletedProcess:
     cmd = ["docker", "compose", "-p", PROJECT, "-f", COMPOSE_ROOT, *extra]
     return subprocess.run(cmd, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=300)
+                          encoding="utf-8", errors="replace", timeout=300,
+                          env={**os.environ, **_DELAY_ENV})
 
 
 def _stats_containers() -> list[str]:
@@ -77,6 +87,10 @@ def main() -> int:
     parser.add_argument("--db", default="kafka_lab")
     parser.add_argument("--db-user", default="rag")
     parser.add_argument("--batch", type=int, default=30)
+    parser.add_argument("--kill-batch", type=int, default=120,
+                        help="kill 轮次的事件数：要够长才能稳定命中处理窗口")
+    parser.add_argument("--kill-delay-ms", type=int, default=50,
+                        help="故障注入：每条消息处理前的人为延迟（仅测试用）")
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
 
@@ -137,6 +151,21 @@ def main() -> int:
             "select count(*) from control_lab.ticket_activity "
             f"where team_id='{team}'")) or 0)
 
+    def processed_count() -> int:
+        return int(_psql(args, (
+            "select count(*) from control.processed_events "
+            f"where consumer_id='{STATS_GROUP}' and event_id in "
+            f"(select event_id from control.domain_events where team_id='{team}')")) or 0)
+
+    def window_state(processed_before: int) -> dict:
+        """kill 必须命中「处理已开始且仍有积压」的窗口，否则不算该场景通过。"""
+        processed = processed_count()
+        return {
+            "processed": processed,
+            "started": processed > processed_before,
+            "remaining": source_events() - processed,
+        }
+
     def dead_letters() -> int:
         return int(_psql(args, (
             "select count(*) from control_lab.consumer_dead_letters "
@@ -172,6 +201,7 @@ def main() -> int:
               str(_stats_containers()))
 
         # ---- 1. 扩容 1 -> 2 -> 3：重平衡后投影仍精确 ----
+        _set_delay(0)
         produce(args.batch)
         for replicas in (2, 3):
             up = _compose(args, "--profile", "consumers", "up", "-d",
@@ -190,23 +220,55 @@ def main() -> int:
 
         # ---- 2. 处理中 kill -9，重启后从已提交位点继续（重复 3 轮）----
         for round_no in range(1, args.repeats + 1):
-            _compose(args, "--profile", "consumers", "stop", "consumer-stats")
-            produce(args.batch)  # 制造积压
-            _compose(args, "--profile", "consumers", "up", "-d",
-                     "--scale", "consumer-stats=1", "consumer-stats")
-            time.sleep(0.4)  # 让消费者开始处理
-            containers = _stats_containers()
-            if containers:
-                subprocess.run(["docker", "kill", "--signal", "KILL", containers[0]],
-                               capture_output=True, text=True, timeout=60)
-            killed = not _stats_containers()
+            hit: dict | None = None
+            attempt = 0
+            for attempt in range(1, 4):
+                print(f"  round {round_no} attempt {attempt}: preparing backlog")
+                _set_delay(0)
+                _compose(args, "--profile", "consumers", "stop", "consumer-stats")
+                produce(args.kill_batch)
+                processed_before = processed_count()
+                # 打开注入延迟后重建消费者：120 条 × 50ms ≈ 6s 的处理窗口
+                _set_delay(args.kill_delay_ms)
+                _compose(args, "--profile", "consumers", "up", "-d",
+                         "--scale", "consumer-stats=1", "consumer-stats")
+                state = _wait(lambda before=processed_before: window_state(before),
+                              lambda s: s["started"] and s["remaining"] > 0,
+                              timeout=60, interval=0.2)
+                if not (state["started"] and state["remaining"] > 0):
+                    # 没命中窗口（消费者还没分到分区，或已处理完），本轮作废重试
+                    details = []
+                    for name in _stats_containers():
+                        env_seen = subprocess.run(
+                            ["docker", "exec", name, "printenv",
+                             "CONTROL_KAFKA_CONSUMER_HANDLER_DELAY_MS"],
+                            capture_output=True, text=True, timeout=30).stdout.strip()
+                        details.append(f"{name} delay={env_seen or '-'}")
+                    print(f"  attempt {attempt}: window missed {state}; "
+                          f"containers={_stats_containers()} {details}")
+                    hit = None
+                    continue
+                containers = _stats_containers()
+                if containers:
+                    subprocess.run(["docker", "kill", "--signal", "KILL", containers[0]],
+                                   capture_output=True, text=True, timeout=60)
+                # 注意：容器全部退出时 _wait 返回**空列表**，不能用 `if gone:` 判断真假。
+                alive = _wait(lambda: _stats_containers(), lambda names: not names,
+                              timeout=15, interval=0.2)
+                if not alive:
+                    state["killed"] = True
+                    hit = state
+                    break
+                hit = None
             expected = source_events()
+            _set_delay(0)  # 重启后恢复正常速度，便于观察追平
             _compose(args, "--profile", "consumers", "up", "-d",
                      "--scale", "consumer-stats=1", "consumer-stats")
             converged = _wait(lambda: stats_total(), lambda v, want=expected: v == want, timeout=150)
-            check(f"round {round_no}: kill -9 mid-backlog then converge",
-                  killed and converged == expected and activity_rows() == expected,
-                  f"killed={killed} stats={converged} activity={activity_rows()} src={expected}")
+            check(f"round {round_no}: kill -9 inside the processing window",
+                  hit is not None and converged == expected and activity_rows() == expected,
+                  f"attempts={attempt} hit={hit} stats={converged} "
+                  f"activity={activity_rows()} src={expected}")
 
         check("fault rounds produced no dead letters", dead_letters() == 0,
               f"dead={dead_letters()}")

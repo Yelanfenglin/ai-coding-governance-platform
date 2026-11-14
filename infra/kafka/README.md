@@ -300,24 +300,32 @@ docker compose -p governance-kafka-lab-obs -f infra/kafka/observability/compose.
 处理耗时/发布结果/发布耗时/重平衡/位点提交/分区暂停/死信。Outbox 年龄与两组 lag 是
 跨进程口径，由 `app.kafka.metrics` 给（Grafana 侧需要 PG exporter，本轮未接）。
 
+抓取用 **DNS SD**（`names: [consumer-stats]`，port 9102）而不是静态地址：`consumer-stats`
+扩到 N 个副本时服务名会解析出多个 A 记录，Prometheus 为每个副本建一个 target（指标是
+每进程计数，静态单 target 只能看到一个副本）；看板按 `group` 聚合。缩容后旧 target 会在
+DNS 刷新周期（约 30s）内以 `down` 状态短暂残留。
+
 **故障矩阵（`scripts/verify_kafka_k5_faults.py`，11/11）**
 
 | 场景 | 结果 |
 |---|---|
 | `consumer-stats` 1→2→3 副本 | 每步重平衡后投影仍精确等于源事件（不重复、不丢失） |
-| 处理积压时 `kill -9`，重启 | 从已提交位点继续，最终追平；**连续 3 轮**均通过 |
+| 处理积压时 `kill -9`，重启 | **必须命中「已开始处理且仍有积压」的窗口**（用 `CONTROL_KAFKA_CONSUMER_HANDLER_DELAY_MS` 注入处理延迟制造可控窗口，默认 0、不影响生产）；连续 3 轮均命中并追平 |
 | 全过程 | 无死信（进程死亡不会被误判为坏消息） |
 
-**负载实验（`scripts/verify_kafka_k5_load.py`，6/6）**
+**负载实验（`scripts/verify_kafka_k5_load.py`，7/7）**
 
-1000 个工单、目标 50/s（实测 42.8/s，受 HTTP 与单进程客户端限制）：
+1000 个工单、目标 50/s（实测 41.2/s，受单进程 HTTP 客户端限制）：
 
 | 指标 | 结果 |
 |---|---|
-| 发布延迟 p50 / p95 | **267ms / 502ms**（入队 → Broker ACK） |
-| 端到端 p50 / p95 | **311ms / 603ms**（入队 → 活动投影落库） |
-| 追平耗时 / 吞吐 | **0.7s** / 约 **1429 events/s** |
-| 资源占用（峰值后） | control-api 8.6% CPU / 90MiB，两个消费者 ~0.4% / 52MiB，relay 0.4% / 51MiB，Kafka 831MiB 常驻 |
+| 发布延迟 p50 / p95 | **267ms / 497ms**（入队 → Broker ACK） |
+| 端到端 p50 / p95 | **285ms / 503ms**（入队 → 活动投影落库） |
+| 生产窗口内的消费速率 | **40.6 events/s**（同窗口进程内 `applied` 增量 ÷ 生产耗时；与 41.2/s 的生产速率一致 = 消费者跟得上） |
+| 尾部追平 | **0.8s**（最后一条事件 → 两组 lag 归零；**不折算吞吐**，消费者在生产期间一直在跑） |
+| 资源占用 | control-api 0.15% CPU / 87MiB，两消费者 ~0.5% / 52MiB，relay 0.5% / 51MiB，Kafka 峰值 168% CPU / 956MiB |
+
+> 吞吐只报「生产窗口内的消费速率」：用总条数除尾部追平时间会严重高估（消费者是边产边消）。
 
 **K5 复验后的四处修复**
 
@@ -328,6 +336,16 @@ docker compose -p governance-kafka-lab-obs -f infra/kafka/observability/compose.
 3. Outbox 计数与年龄按 `destination` 过滤：之前混入其他 destination 的 pending 行。
 4. `AIOKafkaAdminClient` 用 `close()`（0.12 没有 `stop()`），原来 `AttributeError` 被吞、
    Admin 客户端实际未关闭。
+
+**K5 收尾的三处（评审复验）**
+
+1. 吞吐口径：原来用「总条数 ÷ 尾部追平时间」，而消费者在生产期间一直在跑，严重高估。
+   改为同一生产窗口内进程计数增量 ÷ 生产耗时（40.6/s），尾部追平只报时间。
+2. `kill -9` 必须命中处理窗口：新增启动确认（`processed` 增长）与「仍有积压」双重判据，
+   未命中则该轮作废重试；用 `CONTROL_KAFKA_CONSUMER_HANDLER_DELAY_MS`（默认 0）注入
+   50ms 处理延迟制造稳定窗口，避免靠固定 sleep 碰运气。
+3. Prometheus 改 DNS SD 逐副本抓取：`--scale 3` 时能看到 3 个 `consumer-stats` target
+   并按 `group` 聚合，静态单 target 会漏算扩容后的处理量。
 
 ## 下一步
 

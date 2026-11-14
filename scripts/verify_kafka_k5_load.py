@@ -68,6 +68,28 @@ def _lag(report: dict, group_id: str) -> int:
     return -1
 
 
+def _scrape(args, service: str, port: int) -> str:
+    result = subprocess.run(
+        ["docker", "exec", args.api_container, "python", "-c",
+         "import urllib.request;"
+         f"print(urllib.request.urlopen('http://{service}:{port}/metrics',"
+         "timeout=5).read().decode())"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    return result.stdout
+
+
+def _applied(args, service: str, port: int) -> int:
+    """该进程累计 applied 数（每个消费组各一个进程）。"""
+    total = 0
+    for line in _scrape(args, service, port).splitlines():
+        if line.startswith("kafka_events_handled_total") and 'outcome="applied"' in line:
+            try:
+                total += int(float(line.rsplit(" ", 1)[1]))
+            except (IndexError, ValueError):
+                continue
+    return total
+
+
 def _resources() -> list[dict]:
     names = subprocess.run(
         ["docker", "ps", "--filter", "name=governance-kafka-lab", "--format", "{{.Names}}"],
@@ -166,6 +188,9 @@ def main() -> int:
         _wait(lambda: _metrics(args), lambda r: _lag(r, STATS_GROUP) == 0, timeout=60)
 
         before = _resources()
+        # 同一时间窗口内的真实消费速率：生产开始/结束各抓一次进程内 applied 计数。
+        stats_applied_before = _applied(args, "consumer-stats", 9102)
+        activity_applied_before = _applied(args, "consumer-activity", 9103)
         interval = 1.0 / args.rate
         started = time.time()
         failures = 0
@@ -184,9 +209,32 @@ def main() -> int:
                 time.sleep(interval - elapsed)
         produce_seconds = round(time.time() - started, 2)
         achieved = round(args.tickets / produce_seconds, 1) if produce_seconds else 0.0
+        stats_delta = _applied(args, "consumer-stats", 9102) - stats_applied_before
+        activity_delta = _applied(args, "consumer-activity", 9103) - activity_applied_before
         summary["produce_seconds"] = produce_seconds
         summary["achieved_rate"] = achieved
         summary["http_failures"] = failures
+        summary["consumed_during_load"] = {"stats": stats_delta, "activity": activity_delta}
+        summary["consumer_events_per_second"] = (
+            round(min(stats_delta, activity_delta) / produce_seconds, 1)
+            if produce_seconds else 0.0)
+
+        # 同一快照里取「已生产/已处理」，避免像 lag 那样两次采样的时间差。
+        counts = _psql(args, (
+            "select (select count(*) from control.domain_events "
+            f"  where team_id='{team}'), "
+            "       (select count(*) from control.processed_events "
+            f"  where consumer_id='{STATS_GROUP}' and event_id in "
+            "        (select event_id from control.domain_events "
+            f"         where team_id='{team}'))"
+        ))
+        produced, processed_stats = [int(value) for value in counts.split("|")]
+        summary["in_flight_at_scrape"] = max(0, produced - processed_stats)
+        check("consumers processed events during the load window",
+              stats_delta > 0 and activity_delta > 0
+              and stats_delta <= args.tickets and activity_delta <= args.tickets,
+              f"stats={stats_delta} activity={activity_delta} "
+              f"in_flight={summary['in_flight_at_scrape']} produced={args.tickets}")
         check("produced the target ticket count",
               failures == 0 and _psql(args, (
                   "select count(*) from control.domain_events "
@@ -199,9 +247,9 @@ def main() -> int:
                       lambda r: _lag(r, STATS_GROUP) == 0 and _lag(r, ACTIVITY_GROUP) == 0
                       and r["outbox"]["backlog"] == 0, timeout=300)
         drain_seconds = round(time.time() - drain_started, 1)
-        summary["drain_seconds"] = drain_seconds
-        summary["drain_throughput_per_second"] = (
-            round(args.tickets / drain_seconds, 1) if drain_seconds else None)
+        # 尾部追平时间只表示「最后一条事件到 lag 归零」，不折算吞吐：
+        # 消费者在生产期间一直在跑，用总条数除这段时间会严重高估。
+        summary["tail_drain_seconds"] = drain_seconds
         check("both groups drained the backlog",
               _lag(final, STATS_GROUP) == 0 and _lag(final, ACTIVITY_GROUP) == 0
               and final["outbox"]["backlog"] == 0,
