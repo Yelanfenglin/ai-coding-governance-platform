@@ -2,6 +2,10 @@
 
 调用方必须已经开启事务；本模块**不 commit、不碰网络**。任何一步失败都让整个业务
 事务回滚（工单状态、ticket_events、domain_events、outbox_events 同生共死）。
+
+持久化协议（K2 Relay 的唯一依据）：`domain_events.payload` 保存**完整信封**
+（canonical JSON，与消息正文逐字节一致）；`occurred_at` 在入队时由应用以 UTC 固定。
+Relay 必须原样发送该信封，重试时不得重建 event_id、时间或正文。
 """
 
 from __future__ import annotations

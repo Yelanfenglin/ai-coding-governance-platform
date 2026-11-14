@@ -58,17 +58,33 @@ _ALLOWED_KEYS = frozenset(
         "auto_created",
     }
 )
-_STRING_KEYS = frozenset({"from", "to", "previous_state", "prompt_storage"})
+_UUID_KEYS = frozenset({"assignment_id", "ticket_id", "project_id", "device_id"})
 _INT_KEYS = frozenset({"lease_epoch", "attempt_no", "exit_code"})
 _MAX_STRING = 64
 
+#: 工单状态枚举；与 events.TICKET_TRANSITIONS 的键保持一致（有测试守护）。
+TICKET_STATES = frozenset(
+    {
+        "QUEUED", "DISPATCHING", "RUNNING", "REVIEW", "COMPLETED", "BLOCKED",
+        "FAILED", "CANCELLING", "CANCELLED", "INTERRUPTED", "RECONCILING",
+    }
+)
+#: assignment 状态枚举。
+ASSIGNMENT_STATES = frozenset(
+    {
+        "OFFERED", "CLAIMED", "RUNNING", "INTERRUPTED", "RECONCILING",
+        "FAILED", "FINISHED", "CANCELLED",
+    }
+)
+PROMPT_STORAGE_VALUES = frozenset({"inline", "artifact", "purged"})
+
 #: 事件类型 -> 最小必填字段（缺字段直接判合约错误，避免消费端空投影）。
+#: `ticket.cancelled` 允许缺 `assignment_id`：未派工的 QUEUED 工单直接取消时没有 assignment。
 REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "ticket.dispatched": ("assignment_id",),
     "ticket.assignment_claimed": ("assignment_id",),
     "ticket.assignment_retried": ("assignment_id", "attempt_no"),
     "ticket.cancel_requested": ("assignment_id",),
-    "ticket.cancelled": ("assignment_id",),
     "ticket.completed": ("assignment_id",),
     "ticket.failed": ("assignment_id",),
     "ticket.assignment_interrupted": ("assignment_id",),
@@ -109,9 +125,22 @@ def _filter_payload(event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         value = payload[key]
         if value is None:
             continue
-        if key in _STRING_KEYS:
+        if key in _UUID_KEYS:
             if not isinstance(value, str) or len(value) > _MAX_STRING:
-                raise ContractError(f"{event_type}.{key} must be a short string")
+                raise ContractError(f"{event_type}.{key} must be a UUID string")
+            try:
+                uuid.UUID(value)
+            except ValueError as exc:
+                raise ContractError(f"{event_type}.{key} must be a UUID") from exc
+        elif key in ("from", "to"):
+            if value not in TICKET_STATES:
+                raise ContractError(f"{event_type}.{key} must be a ticket state")
+        elif key == "previous_state":
+            if value not in ASSIGNMENT_STATES:
+                raise ContractError(f"{event_type}.{key} must be an assignment state")
+        elif key == "prompt_storage":
+            if value not in PROMPT_STORAGE_VALUES:
+                raise ContractError(f"{event_type}.{key} has an invalid value")
         elif key == "auto_created":
             if not isinstance(value, bool):
                 raise ContractError(f"{event_type}.{key} must be bool")

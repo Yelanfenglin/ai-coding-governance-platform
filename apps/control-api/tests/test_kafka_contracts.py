@@ -44,8 +44,9 @@ def test_event_id_is_deterministic_and_scoped() -> None:
 
 
 def test_envelope_shape_and_allowlist() -> None:
+    assignment = str(uuid4())
     env = _build(payload={
-        "assignment_id": "a-1",
+        "assignment_id": assignment,
         "lease_epoch": 3,
         "attempt_no": 2,
         # 以下都不允许进入消息
@@ -62,8 +63,34 @@ def test_envelope_shape_and_allowlist() -> None:
     assert env["schema_version"] == 1
     assert env["aggregate_type"] == "ticket"
     assert env["ticket_sequence"] == 7
-    assert env["payload"] == {"assignment_id": "a-1", "lease_epoch": 3, "attempt_no": 2}
+    assert env["payload"] == {
+        "assignment_id": assignment, "lease_epoch": 3, "attempt_no": 2,
+    }
     assert env["occurred_at"].endswith("Z")
+
+
+def test_ticket_cancelled_without_assignment_is_allowed() -> None:
+    """未派工的 QUEUED 工单取消没有 assignment_id，必须允许。"""
+    env = _build(event_type="ticket.cancelled", payload={"reason": "user cancelled"})
+    assert env["payload"] == {}
+
+
+def test_uuid_fields_reject_paths() -> None:
+    with pytest.raises(ContractError):
+        _build(payload={"assignment_id": "/home/review/private.key", "lease_epoch": 1})
+
+
+def test_status_fields_reject_unknown_values() -> None:
+    with pytest.raises(ContractError):
+        _build(event_type="ticket.status_changed",
+               payload={"from": "QUEUED", "to": "NOT_A_STATE"})
+
+
+def test_ticket_states_match_transition_table() -> None:
+    from app.events import TICKET_TRANSITIONS
+    from app.kafka.contracts import TICKET_STATES
+
+    assert TICKET_STATES == frozenset(TICKET_TRANSITIONS)
 
 
 def test_unsupported_type_rejected() -> None:

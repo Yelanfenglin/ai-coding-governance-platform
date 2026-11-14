@@ -179,6 +179,29 @@ async def main_async() -> int:
         check("ticket.created wrote outbox row", outbox == "1", f"outbox={outbox}")
         check("prompt not in integration payload", payload_leak == "0", f"leaks={payload_leak}")
 
+        # 未派工的 QUEUED 工单没有 assignment_id；Kafka 开启时取消也必须成功。
+        code, cancelled = await asyncio.to_thread(
+            send_http, "POST", f"/api/v1/teams/{team}/tickets/{ticket}/cancel",
+            {"reason": "k1 review"})
+        check("cancel QUEUED ticket with kafka enabled",
+              code == 200 and cancelled.get("ticket_status") == "CANCELLED",
+              f"{code} {cancelled}")
+        cancel_domain = _psql(args, (
+            "select count(*) from control.domain_events "
+            f"where team_id='{team}' and event_type='ticket.cancelled'"))
+        cancel_outbox = _psql(args, (
+            "select count(*) from control.outbox_events o "
+            "join control.domain_events d on d.event_id = o.event_id "
+            f"where o.team_id='{team}' and d.event_type='ticket.cancelled'"))
+        leaked = _psql(args, (
+            "select count(*) from control.domain_events "
+            f"where team_id='{team}' and event_type='ticket.cancelled' "
+            "and (payload->'payload' ? 'assignment_id' or payload->'payload' ? 'reason')"))
+        check("ticket.cancelled wrote domain/outbox",
+              cancel_domain == "1" and cancel_outbox == "1",
+              f"domain={cancel_domain} outbox={cancel_outbox}")
+        check("cancelled payload has no assignment/reason", leaked == "0", f"leaks={leaked}")
+
         snippet = subprocess.run(
             ["docker", "exec", "-i", args.api_container, "python", "-", team, ticket, user],
             input=_ROLLBACK_SNIPPET, capture_output=True, text=True,
