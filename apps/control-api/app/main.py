@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager, suppress
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from sqlalchemy import text
 
 from .db import SessionLocal, app_role_state, engine, set_app_role
@@ -30,6 +30,7 @@ from .routes.tickets import item_router as tickets_item_router
 from .routes.tickets import list_router as tickets_list_router
 from .settings import settings
 from .startup_checks import assert_secure_configuration
+from .telemetry import HTTPMetricsMiddleware, api_metrics
 from .ws import router as ws_router
 
 
@@ -41,22 +42,18 @@ async def lifespan(_app: FastAPI):
         app_database_url=settings.app_database_url,
         allow_insecure=settings.allow_insecure_defaults,
     )
+    await registry.start(settings.device_routing_redis_url, settings.device_routing_namespace)
     yield
-    # 优雅停机兜底：先通知在线设备（让 daemon 等在途任务完成），再关连接。
-    # 不改 DB draining——普通重启不应把集群永久留在 drain 状态。
+    # 正常入口 app.run 在 Uvicorn 关 WS 前排空；这里保留幂等清理。
     with suppress(Exception):
-        drain_timeout = 30.0
-        await registry.broadcast(
-            {"type": "goaway", "reason": "server_shutdown",
-             "reconnect_after_ms": 1000, "drain_timeout_seconds": drain_timeout}
-        )
-        # 给在途任务时间完成 artifact/ack/final；daemon 主动关连接后再强制收口。
-        await registry.wait_until_empty(drain_timeout)
-        await registry.close_all(code=4000, reason="server shutting down")
+        await registry.drain()
     await engine.dispose()
+    await registry.stop()
 
 
 app = FastAPI(title="Control API", version="0.1.0", lifespan=lifespan)
+app.add_middleware(HTTPMetricsMiddleware)
+app.add_api_route("/metrics", api_metrics, include_in_schema=False)
 app.include_router(auth_router)
 app.include_router(admin_router)
 app.include_router(artifacts_router)
@@ -86,9 +83,16 @@ async def live() -> dict[str, object]:
 
 
 @app.get("/health/ready")
-async def ready() -> dict[str, object]:
+async def ready(response: Response) -> dict[str, object]:
+    # HTTP 探针只看状态码；所有未就绪分支必须返回 503。
+    response.status_code = 503
     checks: dict[str, object] = {"database": False}
     try:
+        if registry.draining:
+            return {"ready": False, "reason": "server_draining", "checks": checks}
+        checks["device_routing"] = await registry.routing_ready()
+        if not checks["device_routing"]:
+            return {"ready": False, "reason": "device_routing_unavailable", "checks": checks}
         async with SessionLocal() as session:
             await set_app_role(session)
             await session.execute(text("select 1"))
@@ -120,4 +124,5 @@ async def ready() -> dict[str, object]:
             return {"ready": False, "reason": "incarnation_mismatch", "checks": checks}
     except Exception as exc:  # 启动早期 DB 不可用是正常态，不抛 500
         return {"ready": False, "reason": type(exc).__name__, "checks": checks}
+    response.status_code = 200
     return {"ready": True, "checks": checks}

@@ -3,7 +3,7 @@ from __future__ import annotations
 import secrets
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,6 +31,46 @@ class PairDevice(BaseModel):
     code: str = Field(min_length=16, max_length=200)
     machine_label: str = Field(min_length=1, max_length=200)
     public_key: str = Field(min_length=1, max_length=2000)
+
+
+class WorkspaceBindingCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    project_id: UUID
+    workspace_ref: str = Field(min_length=1, max_length=200)
+    workspace_identity_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+@router.post("/{device_id}/workspace-bindings", status_code=status.HTTP_201_CREATED)
+async def bind_workspace(
+    team_id: UUID, device_id: UUID, body: WorkspaceBindingCreate, response: Response,
+    auth: AuthContext = Depends(require_team_role("admin")),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    """Register the host-computed identity; changing an existing binding requires retirement."""
+    await set_tenant_context(session, team_id, auth.user_id)
+    params = {"t": str(team_id), "d": str(device_id), "p": str(body.project_id),
+              "ref": body.workspace_ref, "hash": body.workspace_identity_hash}
+    allowed = (await session.execute(text(
+        "select 1 from control.projects p "
+        "join control.device_team_grants g on g.team_id=p.team_id "
+        "join control.devices d on d.id=g.device_id "
+        "where p.id=:p and p.team_id=:t and p.archived_at is null "
+        "and d.id=:d and d.status='active' and g.status='active'"), params)).first()
+    if allowed is None:
+        raise HTTPException(status_code=404, detail="active device/project not found in this team")
+    row = (await session.execute(text(
+        "insert into control.workspace_bindings(device_id,project_id,workspace_ref,workspace_identity_hash) "
+        "values (:d,:p,:ref,:hash) on conflict do nothing returning id"), params)).first()
+    if row is None:
+        row = (await session.execute(text(
+            "select id from control.workspace_bindings where device_id=:d and project_id=:p "
+            "and workspace_identity_hash=:hash and archived_at is null"), params)).first()
+        if row is None:
+            raise HTTPException(status_code=409, detail="workspace binding conflicts with an active binding")
+        response.status_code = status.HTTP_200_OK
+    await session.commit()
+    return {"id": str(row[0]), "device_id": str(device_id), "project_id": str(body.project_id),
+            "workspace_identity_hash": body.workspace_identity_hash}
 
 
 @router.post("/pairing-codes", status_code=status.HTTP_201_CREATED)

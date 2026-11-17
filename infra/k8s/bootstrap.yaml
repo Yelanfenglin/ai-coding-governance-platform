@@ -1,0 +1,47 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: control-bootstrap
+  namespace: embedded-control-lab
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 120
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: bootstrap
+          image: embedded-control-k8s:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: CONTROL_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: control-db-admin
+                  key: CONTROL_DATABASE_URL
+            - name: CONTROL_BOOTSTRAP_EMAIL
+              valueFrom:
+                secretKeyRef:
+                  name: control-bootstrap
+                  key: CONTROL_BOOTSTRAP_EMAIL
+          command: ["/bin/sh", "-ec"]
+          args:
+            - python -m app.bootstrap --email "$CONTROL_BOOTSTRAP_EMAIL" --password-stdin < /bootstrap/password
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          volumeMounts:
+            - name: credentials
+              mountPath: /bootstrap
+              readOnly: true
+      volumes:
+        - name: credentials
+          secret:
+            secretName: control-bootstrap
+            items:
+              - key: CONTROL_BOOTSTRAP_PASSWORD
+                path: password

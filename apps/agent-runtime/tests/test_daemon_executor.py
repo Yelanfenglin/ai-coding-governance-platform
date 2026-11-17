@@ -5,7 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from app.daemon.executor import build_args, execute_offer
+from app.daemon.config import DaemonConfig
+from app.daemon.executor import build_args, execute_offer, offer_args
 from app.daemon.journal import Journal
 
 
@@ -106,3 +107,39 @@ async def test_runner_exception_marks_failed_then_reraises(tmp_path: Path) -> No
     record = journal.load("a-1")
     assert record["state"] == "failed"
     assert record["error"] == "RuntimeError"
+
+
+def test_offer_args_uses_host_verification_and_delivery_directory(tmp_path: Path) -> None:
+    config = DaemonConfig(
+        ws_url="ws://localhost/ws/devices", device_id="device", private_key=b"x" * 32,
+        journal_dir=tmp_path / "journal", workspace=tmp_path / "workspace",
+        verification=tmp_path / "host-check.json",
+    )
+    args = offer_args(config, {"assignment_id": "a-1", "prompt": "repair",
+                               "workspace": str(tmp_path / "untrusted")})
+    assert Path(args.workspace) == config.workspace
+    assert args.verification == config.verification
+    assert args.delivery_dir == config.journal_dir / "deliveries" / "a-1"
+
+
+async def test_task_finished_follows_host_result_and_delivery_record(tmp_path: Path) -> None:
+    journal = Journal(tmp_path / "journal")
+    delivery = tmp_path / "delivery.json"
+    events = []
+
+    async def runner(_args, *, result_sink, event_sink, **_kwargs):
+        event_sink({"type": "TurnFinished"})
+        delivery.write_text('{"verification":"passed"}', encoding="utf-8")
+        result_sink({"verification": {"status": "passed"}, "delivery": str(delivery)}, 0)
+        assert not any(event["type"] == "TaskFinished" for event in events)
+        return 0
+
+    def sink(event):
+        if event["type"] == "TaskFinished":
+            assert delivery.is_file() and journal.load("a-1")["state"] == "finished"
+            assert event["response"]["verification"]["status"] == "passed"
+        events.append(event)
+
+    await execute_offer(journal, {"assignment_id": "a-1"}, args_factory=_factory(tmp_path),
+                        runner=runner, event_sink=sink)
+    assert [event["type"] for event in events] == ["TurnFinished", "TaskFinished"]

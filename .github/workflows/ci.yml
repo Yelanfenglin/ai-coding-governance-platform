@@ -6,6 +6,51 @@ on:
   pull_request:
 
 jobs:
+  k8s-control:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: k8s-control-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install check dependencies
+        run: pip install -e './apps/agent-runtime[dev,web]'
+      - name: Install pinned Kubernetes tools
+        run: |
+          mkdir -p "$RUNNER_TEMP/k8s-tools"
+          curl -fsSL https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64 -o "$RUNNER_TEMP/k8s-tools/kind"
+          curl -fsSL https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl -o "$RUNNER_TEMP/k8s-tools/kubectl"
+          chmod +x "$RUNNER_TEMP/k8s-tools/kind" "$RUNNER_TEMP/k8s-tools/kubectl"
+          echo "$RUNNER_TEMP/k8s-tools" >> "$GITHUB_PATH"
+      - name: Lint Kubernetes checks
+        run: ruff check --select E,F,I,UP,B,SIM --line-length 100 --target-version py312 scripts/verify_k8s.py scripts/k8s_harness.py scripts/k8s_device_checks.py scripts/k8s_kafka_checks.py
+      - name: Verify a fresh cluster, device recovery, SIGTERM and KEDA
+        env:
+          PYTHONNOUSERSITE: "1"
+          PYTHONPATH: apps/agent-runtime
+        run: python scripts/verify_k8s.py --output output/k8s-ci
+      - name: Remove only this check cluster
+        if: always()
+        run: |
+          if [[ -f output/k8s-ci/cluster-name ]]; then
+            kind delete cluster --name "$(cat output/k8s-ci/cluster-name)" --kubeconfig output/k8s-ci/private/kubeconfig
+          fi
+      - name: Retain check report and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k8s-control
+          path: |
+            output/k8s-ci/report.json
+            output/k8s-ci/logs/
+            output/k8s-ci/diagnostics/
+          retention-days: 7
+
   python:
     runs-on: ubuntu-latest
     strategy:
@@ -32,11 +77,26 @@ jobs:
       - name: Lint
         working-directory: ${{ matrix.app }}
         run: ruff check .
+      - name: Start isolated routing-test Redis
+        if: matrix.app == 'apps/control-api'
+        run: |
+          docker run -d --name control-routing-test -p 127.0.0.1:16379:6379 redis:7-alpine
+          for attempt in $(seq 1 30); do
+            if docker exec control-routing-test redis-cli ping; then
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
       - name: Unit tests
         working-directory: ${{ matrix.app }}
         env:
           PYTHONNOUSERSITE: "1"
+          CONTROL_TEST_REDIS_URL: ${{ matrix.app == 'apps/control-api' && 'redis://127.0.0.1:16379/0' || '' }}
         run: pytest -q -m "not integration"
+      - name: Remove routing-test Redis
+        if: always() && matrix.app == 'apps/control-api'
+        run: docker rm -f control-routing-test
 
   compose-baseline:
     runs-on: ubuntu-latest

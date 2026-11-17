@@ -1,0 +1,90 @@
+discovery.kubernetes "control" {
+  role = "pod"
+  namespaces { names = ["embedded-control-lab"] }
+}
+
+discovery.relabel "metrics" {
+  targets = discovery.kubernetes.control.targets
+  rule {
+    source_labels = ["__meta_kubernetes_pod_annotation_prometheus_io_scrape"]
+    regex = "true"
+    action = "keep"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_container_port_name"]
+    regex = "http|metrics"
+    action = "keep"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_phase"]
+    regex = "Running"
+    action = "keep"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_namespace"]
+    target_label = "namespace"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_name"]
+    // 避免覆盖 kube-state-metrics 自带的被观测 pod 标签。
+    target_label = "scrape_pod"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_label_app"]
+    target_label = "component"
+  }
+  rule {
+    target_label = "cluster"
+    replacement = "embedded-lab"
+  }
+}
+
+prometheus.scrape "control" {
+  targets = discovery.relabel.metrics.output
+  job_name = "k8s-control"
+  scrape_interval = "5s"
+  scrape_timeout = "3s"
+  forward_to = [prometheus.remote_write.local.receiver]
+}
+
+prometheus.remote_write "local" {
+  endpoint { url = "http://monitor-prometheus:9090/api/v1/write" }
+}
+
+discovery.relabel "logs" {
+  targets = discovery.kubernetes.control.targets
+  rule {
+    source_labels = ["__meta_kubernetes_pod_label_app"]
+    regex = ".+"
+    action = "keep"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_namespace"]
+    target_label = "namespace"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_name"]
+    target_label = "pod"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_container_name"]
+    target_label = "container"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_label_app"]
+    target_label = "component"
+  }
+  rule {
+    target_label = "job"
+    replacement = "k8s-control"
+  }
+}
+
+loki.source.kubernetes "control" {
+  targets = discovery.relabel.logs.output
+  forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+  endpoint { url = "http://monitor-loki:3100/loki/api/v1/push" }
+}

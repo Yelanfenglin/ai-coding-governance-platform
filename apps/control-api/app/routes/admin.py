@@ -94,7 +94,7 @@ async def start_drain(
     await _require_cluster_admin(auth, session)
     generation = await _set_draining(True, f"drain: {body.reason}")
     frame = goaway_frame(body, generation)
-    notified = await registry.broadcast(frame)
+    notified = await registry.broadcast(frame, cluster=True)
     return {"draining": True, "notified": notified, "goaway": frame}
 
 

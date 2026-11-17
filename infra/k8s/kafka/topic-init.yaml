@@ -1,0 +1,39 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kafka-topic-init
+  namespace: embedded-control-lab
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 240
+  template:
+    metadata:
+      labels:
+        app: kafka-topic-init
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: topics
+          image: apache/kafka:4.4.0
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "/init/topics.sh"]
+          env:
+            - name: KAFKA_BOOTSTRAP
+              value: kafka:9092
+            - name: KAFKA_HEAP_OPTS
+              value: -Xms64m -Xmx128m
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 384Mi
+          volumeMounts:
+            - name: topics
+              mountPath: /init
+              readOnly: true
+      volumes:
+        - name: topics
+          configMap:
+            name: kafka-topics

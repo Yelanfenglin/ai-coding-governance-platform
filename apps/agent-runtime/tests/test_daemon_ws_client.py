@@ -158,10 +158,12 @@ async def test_duplicate_offer_is_deduplicated(tmp_path: Path) -> None:
 
 async def test_cancel_request_sets_event(tmp_path: Path) -> None:
     client, ws = _client(tmp_path)
+    client.journal.record_offer(_offer(client))
     ws.frames = [{"type": "cancel.request", "assignment_id": "a-1"}]
     event = asyncio.Event()
     client._cancel_events["a-1"] = event
     await client._receive_loop(ws)
+    await asyncio.gather(*client._tasks)
     assert event.is_set()
 
 
@@ -349,7 +351,7 @@ async def test_goaway_sets_event_and_blocks_new_offers(tmp_path: Path) -> None:
     assert client._goaway.is_set()
     assert client._goaway_info["reason"] == "rolling_deploy"
 
-    client._draining = True
+    assert client._draining is True
     ws.frames = [{"type": "offer", "assignment_id": "a-1"}]
     await client._receive_loop(ws)
     assert client._tasks == set(), "drain 之后不能接新 offer"
@@ -567,3 +569,85 @@ async def test_final_persisted_before_delivery_on_disconnect(tmp_path: Path) -> 
         frame for _aid, kind, frame in client.journal.pending_controls() if kind == "final"
     ]
     assert len(finals) == 1 and finals[0]["succeeded"] is False
+
+
+async def test_session_cancellation_records_stopped_execution(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def runner(_args, **_kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    async def request(_ws, _payload, _key):
+        return {"type": "claim_ack", "already": False}
+
+    client._runner = runner
+    client._request = request
+    task = asyncio.create_task(client._handle_offer(ws, _offer(client)))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert stopped.is_set()
+    assert client.journal.load("a-1")["state"] == "failed"
+    controls = client.journal.pending_controls()
+    assert len(controls) == 1 and controls[0][1] == "final"
+    assert controls[0][2]["succeeded"] is False
+
+
+async def test_cancel_of_stopped_execution_closes_after_reconnect(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+    client.journal.record_offer(_offer(client))
+    client.journal.mark("a-1", "failed")
+    client.journal.enqueue_control("a-1", "final", {
+        "type": "assignment.final", "assignment_id": "a-1", "lease_epoch": 1, "succeeded": False,
+    })
+
+    async def request(_ws, payload, _key):
+        ws.sent.append(payload)
+        return {"type": "cancel_ack", "ok": True}
+
+    client._request = request
+    await client._handle_cancel(ws, {"assignment_id": "a-1", "lease_epoch": 1})
+    assert client.journal.load("a-1")["state"] == "cancelled"
+    assert client.journal.pending_controls() == []
+    assert [frame["type"] for frame in ws.sent] == ["cancel_ack"]
+
+
+async def test_stale_cancel_does_not_stop_current_epoch(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+    client.journal.record_offer({**_offer(client), "lease_epoch": 2})
+    client.journal.mark("a-1", "running")
+    event = asyncio.Event()
+    client._cancel_events["a-1"] = event
+    await client._handle_cancel(ws, {"assignment_id": "a-1", "lease_epoch": 1})
+    assert not event.is_set() and ws.sent == []
+
+
+async def test_cancel_intent_survives_disconnect_during_diff_upload(tmp_path: Path) -> None:
+    client, ws = _client(tmp_path)
+
+    async def runner(_args, *, cancel_event=None, event_sink=None, **_kwargs):
+        (tmp_path / "changed.py").write_text("value = 1\n", encoding="utf-8")
+        event_sink({"step": "stopped"})
+        cancel_event.set()
+        return 1
+
+    async def request(_ws, _payload, _key):
+        return {"type": "claim_ack", "already": False}
+
+    async def closed(*_args, **_kwargs):
+        raise ConnectionError("disconnected during delivery")
+
+    client._runner = runner
+    client._request = request
+    client._upload_diff = closed
+    with pytest.raises(ConnectionError):
+        await client._handle_offer(ws, _offer(client))
+    controls = client.journal.pending_controls()
+    assert len(controls) == 1 and controls[0][1] == "cancel"

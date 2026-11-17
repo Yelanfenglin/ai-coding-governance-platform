@@ -1,0 +1,119 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: control-artifacts
+  namespace: embedded-control-lab
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: control-api
+  namespace: embedded-control-lab
+spec:
+  selector:
+    app: control-api
+  ports:
+    - port: 8090
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: control-api
+  namespace: embedded-control-lab
+spec:
+  # 设备连接通过 Redis 按连接 token 跨实例路由；业务状态仍在 PG。
+  replicas: 2
+  minReadySeconds: 3
+  progressDeadlineSeconds: 120
+  revisionHistoryLimit: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: control-api
+  template:
+    metadata:
+      labels:
+        app: control-api
+      annotations:
+        prometheus.io/scrape: "true"
+    spec:
+      # 设备排空 30s，另为连接/HTTP 与存储连接清理预留退出时间。
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: control-api
+          image: embedded-control-k8s:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: CONTROL_HOST
+              value: 0.0.0.0
+            - name: CONTROL_ALLOW_INSECURE_DEFAULTS
+              value: "false"
+            - name: CONTROL_KAFKA_EVENTS_ENABLED
+              value: "false"
+            - name: CONTROL_ARTIFACT_DIR
+              value: /data/artifacts
+            - name: CONTROL_DEVICE_ROUTING_REDIS_URL
+              value: redis://redis:6379/0
+            - name: CONTROL_DEVICE_ROUTING_NAMESPACE
+              value: control:embedded-control-lab
+            - name: CONTROL_APP_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: control-api-secrets
+                  key: CONTROL_APP_DATABASE_URL
+            - name: CONTROL_PROMPT_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: control-api-secrets
+                  key: CONTROL_PROMPT_KEY
+            - name: CONTROL_EXPECTED_INCARNATION
+              valueFrom:
+                secretKeyRef:
+                  name: control-api-secrets
+                  key: CONTROL_EXPECTED_INCARNATION
+                  optional: true
+          ports:
+            - name: http
+              containerPort: 8090
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 2
+            timeoutSeconds: 3
+            failureThreshold: 1
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          volumeMounts:
+            - name: artifacts
+              mountPath: /data/artifacts
+      volumes:
+        - name: artifacts
+          persistentVolumeClaim:
+            claimName: control-artifacts

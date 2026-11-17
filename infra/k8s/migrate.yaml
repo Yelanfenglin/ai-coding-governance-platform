@@ -1,0 +1,59 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: control-migrate
+  namespace: embedded-control-lab
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 180
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: embedded-control-k8s:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: CONTROL_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: control-db-admin
+                  key: CONTROL_DATABASE_URL
+            - name: CONTROL_APP_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: control-api-secrets
+                  key: CONTROL_APP_DATABASE_URL
+            - name: CONTROL_SCHEMA_SQL
+              value: /schema/schema-a0a.sql
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              alembic upgrade head
+              python - <<'PY'
+              import os
+              import psycopg
+              from psycopg import sql
+              from sqlalchemy.engine import make_url
+              admin = make_url(os.environ["CONTROL_DATABASE_URL"])
+              app = make_url(os.environ["CONTROL_APP_DATABASE_URL"])
+              with psycopg.connect(host=admin.host, port=admin.port, dbname=admin.database,
+                                  user=admin.username, password=admin.password) as connection:
+                  connection.execute(sql.SQL("ALTER ROLE {} PASSWORD {}").format(
+                      sql.Identifier(app.username), sql.Literal(app.password)))
+              PY
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          volumeMounts:
+            - name: schema
+              mountPath: /schema
+              readOnly: true
+      volumes:
+        - name: schema
+          configMap:
+            name: control-schema

@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from .events import append_ticket_event, ensure_stream_cursor
 from .settings import settings
+from .telemetry import WorkerTelemetry
 
 EXPIRED = text(
     """
@@ -178,8 +179,15 @@ async def run_once(limit: int = 100) -> dict[str, int]:
 
 
 async def run_loop(interval: int, limit: int) -> None:
+    metrics = WorkerTelemetry("reconcile", interval)
+    metrics.serve(settings.worker_metrics_port)
     while True:
-        stats = await run_once(limit)
+        try:
+            stats = await run_once(limit)
+        except Exception:
+            metrics.error()
+            raise
+        metrics.record(stats)
         print(f"lease reconcile: {stats}", flush=True)
         await asyncio.sleep(interval)
 

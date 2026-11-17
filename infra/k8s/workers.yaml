@@ -1,0 +1,104 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: reconcile-worker
+  namespace: embedded-control-lab
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: reconcile-worker
+  template:
+    metadata:
+      labels:
+        app: reconcile-worker
+      annotations:
+        prometheus.io/scrape: "true"
+    spec:
+      containers:
+        - name: reconcile
+          image: embedded-control-k8s:local
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "app.reconcile", "--interval", "5"]
+          env:
+            - name: CONTROL_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: control-db-admin
+                  key: CONTROL_DATABASE_URL
+            - name: CONTROL_WORKER_METRICS_PORT
+              value: "9400"
+          ports:
+            - name: metrics
+              containerPort: 9400
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 192Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: artifact-retention-worker
+  namespace: embedded-control-lab
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: artifact-retention-worker
+  template:
+    metadata:
+      labels:
+        app: artifact-retention-worker
+      annotations:
+        prometheus.io/scrape: "true"
+    spec:
+      containers:
+        - name: retention
+          image: embedded-control-k8s:local
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "app.artifact_retention", "--interval", "5"]
+          env:
+            - name: CONTROL_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: control-db-admin
+                  key: CONTROL_DATABASE_URL
+            - name: CONTROL_ARTIFACT_DIR
+              value: /data/artifacts
+            - name: CONTROL_WORKER_METRICS_PORT
+              value: "9400"
+          ports:
+            - name: metrics
+              containerPort: 9400
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 192Mi
+          volumeMounts:
+            - name: artifacts
+              mountPath: /data/artifacts
+      volumes:
+        - name: artifacts
+          persistentVolumeClaim:
+            claimName: control-artifacts

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from ..cli import build_parser, run_once
+from .config import DaemonConfig
 from .journal import Journal
 
 Runner = Callable[..., Awaitable[int]]
@@ -50,6 +51,17 @@ def build_args(
     return build_parser().parse_args(argv)
 
 
+def offer_args(config: DaemonConfig, offer: dict[str, Any]) -> argparse.Namespace:
+    extra = ["--delivery-dir", str(config.journal_dir / "deliveries" / str(offer["assignment_id"]))]
+    if config.verification is not None:
+        extra.extend(["--verification", str(config.verification)])
+    return build_args(
+        prompt=str(offer.get("prompt") or ""), workspace=config.workspace,
+        state_dir=config.journal_dir / "state", model=config.model,
+        base_url=config.base_url, api_key=config.api_key, extra=extra,
+    )
+
+
 async def execute_offer(
     journal: Journal,
     offer: dict[str, Any],
@@ -72,12 +84,19 @@ async def execute_offer(
         return {"status": "duplicate", "assignment_id": assignment_id}
 
     journal.mark(assignment_id, "running")
+    response: dict[str, Any] = {}
+
+    def receive(value: dict, code: int) -> None:
+        response.update(value)
+        if result_sink is not None:
+            result_sink(value, code)
+
     try:
         args = args_factory(offer)
         status = await runner(
             args,
             event_sink=event_sink,
-            result_sink=result_sink,
+            result_sink=receive,
             cancel_event=cancel_event,
             console=False,
         )
@@ -87,4 +106,7 @@ async def execute_offer(
 
     final = "finished" if int(status) == 0 else "failed"
     journal.mark(assignment_id, final, exit_code=int(status))
+    if event_sink is not None and response:
+        event_sink({"type": "TaskFinished", "status": final,
+                    "response": response, "exit_code": int(status)})
     return {"status": final, "assignment_id": assignment_id, "exit_code": int(status)}

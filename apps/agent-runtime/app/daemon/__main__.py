@@ -13,11 +13,10 @@ The daemon reconnects indefinitely and replays event/final/cancel outboxes.
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 
 from ..cli import run_once
 from .config import load_config
-from .executor import build_args
+from .executor import offer_args
 from .journal import Journal
 from .ws_client import DeviceClient
 
@@ -25,23 +24,12 @@ from .ws_client import DeviceClient
 async def _run() -> None:
     config = load_config()
     journal = Journal(config.journal_dir)
-    state_dir = config.journal_dir / "state"
-
-    def args_factory(offer: dict[str, object]):
-        return build_args(
-            prompt=str(offer.get("prompt") or ""),
-            workspace=Path(str(offer.get("workspace") or config.workspace)),
-            state_dir=state_dir,
-            model=config.model,
-            base_url=config.base_url,
-            api_key=config.api_key,
-        )
 
     client = DeviceClient(
         config,
         journal,
         runner=run_once,
-        args_factory=args_factory,
+        args_factory=lambda offer: offer_args(config, offer),
     )
     await client.run_forever()
 

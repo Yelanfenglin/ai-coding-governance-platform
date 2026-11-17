@@ -1,0 +1,105 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kafka-relay
+  namespace: embedded-control-lab
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: kafka-relay
+  template:
+    metadata:
+      labels:
+        app: kafka-relay
+      annotations:
+        prometheus.io/scrape: "true"
+    spec:
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: relay
+          image: embedded-control-k8s:local
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "app.kafka.relay", "--interval", "0.2"]
+          env:
+            - name: CONTROL_KAFKA_RELAY_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: kafka-workers
+                  key: CONTROL_KAFKA_RELAY_DATABASE_URL
+            - name: CONTROL_KAFKA_BOOTSTRAP_SERVERS
+              value: kafka:9092
+            - name: CONTROL_KAFKA_METRICS_PORT
+              value: "9101"
+          ports:
+            - name: metrics
+              containerPort: 9101
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 192Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: consumer-stats
+  namespace: embedded-control-lab
+spec:
+  # 不声明 replicas，避免重新 apply 时覆盖 HPA 的副本数；首次默认 1。
+  selector:
+    matchLabels:
+      app: consumer-stats
+  template:
+    metadata:
+      labels:
+        app: consumer-stats
+      annotations:
+        prometheus.io/scrape: "true"
+    spec:
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: consumer
+          image: embedded-control-k8s:local
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "app.kafka.consumer", "--group", "stats", "--interval", "0.2"]
+          env:
+            - name: CONTROL_KAFKA_STATS_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: kafka-workers
+                  key: CONTROL_KAFKA_STATS_DATABASE_URL
+            - name: CONTROL_KAFKA_BOOTSTRAP_SERVERS
+              value: kafka:9092
+            - name: CONTROL_KAFKA_STATS_GROUP_ID
+              value: lab-ticket-stats-v1
+            - name: CONTROL_KAFKA_METRICS_PORT
+              value: "9102"
+            - name: CONTROL_KAFKA_CONSUMER_MAX_POLL_RECORDS
+              value: "10"
+            - name: CONTROL_KAFKA_CONSUMER_HANDLER_DELAY_MS
+              value: "0"
+          ports:
+            - name: metrics
+              containerPort: 9102
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 192Mi

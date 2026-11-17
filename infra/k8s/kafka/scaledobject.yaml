@@ -1,0 +1,37 @@
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: ticket-stats
+  namespace: embedded-control-lab
+spec:
+  scaleTargetRef:
+    name: consumer-stats
+  pollingInterval: 5
+  minReplicaCount: 1
+  maxReplicaCount: 3
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies:
+            - type: Pods
+              value: 2
+              periodSeconds: 15
+        scaleDown:
+          # 1..N 的回缩由 HPA 控制；KEDA cooldownPeriod 只影响回到 0。
+          stabilizationWindowSeconds: 60
+          policies:
+            - type: Pods
+              value: 2
+              periodSeconds: 15
+  triggers:
+    - type: kafka
+      metadata:
+        bootstrapServers: kafka.embedded-control-lab.svc.cluster.local:9092
+        consumerGroup: lab-ticket-stats-v1
+        # 同组还消费 replay Topic；省略 topic 可一并计入已订阅 Topic 的积压。
+        # minReplicaCount=1 确保新组也有消费者建立订阅和初始位点。
+        offsetResetPolicy: earliest
+        lagThreshold: "50"
+        allowIdleConsumers: "false"

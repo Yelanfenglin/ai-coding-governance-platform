@@ -19,7 +19,7 @@ import json
 import secrets
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from typing import Any
 
 import websockets
@@ -128,14 +128,13 @@ class DeviceClient:
                 heartbeat.cancel()
                 receiver.cancel()
                 drain_watcher.cancel()
-                for task in (heartbeat, receiver, drain_watcher):
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
-                for task in list(self._tasks):
+                # A broken transport makes receiver raise as well. Its exception
+                # must not skip cancellation and cleanup of local execution.
+                await asyncio.gather(heartbeat, receiver, drain_watcher, return_exceptions=True)
+                in_flight = list(self._tasks)
+                for task in in_flight:
                     task.cancel()
-                for task in list(self._tasks):
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
+                await asyncio.gather(*in_flight, return_exceptions=True)
 
     async def _drain_on_goaway(self, ws: Any, receiver: asyncio.Task) -> None:
         """goaway：停止接新 offer -> 等在途任务收口 -> 主动关连接 -> 重连。"""
@@ -216,6 +215,8 @@ class DeviceClient:
                 continue
             kind = message.get("type")
             if kind == "goaway":
+                # 收帧即停接单，不能等 watcher 调度后才设置（下一帧可能已经是 offer）。
+                self._draining = True
                 self._goaway_info = message
                 self._goaway.set()
             elif kind == "offer":
@@ -223,9 +224,7 @@ class DeviceClient:
                 if not self._draining and assignment_id not in self._inflight:
                     self._spawn(self._handle_offer(ws, message))
             elif kind == "cancel.request":
-                event = self._cancel_events.get(str(message.get("assignment_id") or ""))
-                if event is not None:
-                    event.set()
+                self._spawn(self._handle_cancel(ws, message))
             elif kind in ACK_TYPES:
                 self._resolve_response(message)
 
@@ -260,12 +259,12 @@ class DeviceClient:
         assignment_id = str(offer["assignment_id"])
         if assignment_id in self._inflight:
             return
-        self._inflight.add(assignment_id)
         epoch = int(offer.get("lease_epoch", 1))
         self.journal.record_offer(offer)
         existing = self.journal.load(assignment_id) or {}
         if existing.get("state") in ("finished", "failed", "cancelled"):
             return
+        self._inflight.add(assignment_id)
         cancel_event = asyncio.Event()
         self._cancel_events[assignment_id] = cancel_event
         try:
@@ -295,12 +294,15 @@ class DeviceClient:
             else:
                 def sink(event: object) -> None:
                     sequence = len(events) + 1
+                    payload = ({"type": type(event).__name__, **asdict(event)}
+                               if is_dataclass(event) and not isinstance(event, type) else
+                               event if isinstance(event, dict) else {"event": str(event)})
                     record = {
                         "event_id": str(uuid.uuid4()),
                         "sequence": sequence,
                         "source_sequence": sequence,
                         "type": "daemon.event",
-                        "payload": event if isinstance(event, dict) else {"event": str(event)},
+                        "payload": payload,
                     }
                     events.append(record)
                     self.journal.enqueue_event(assignment_id, record)
@@ -327,7 +329,9 @@ class DeviceClient:
                 # 执行结果先可靠落盘：在任何网络交付（diff/events/final）之前把终态写入
                 # control outbox。上传/回传期间连接断开也不会丢终态；succeeded 先按保守
                 # 值 false 落盘，交付全部成功后再覆盖为真实结果。
-                if not cancel_event.is_set():
+                if cancel_event.is_set():
+                    self._queue_cancel(assignment_id, epoch)
+                else:
                     self.journal.enqueue_control(
                         assignment_id,
                         "final",
@@ -362,14 +366,7 @@ class DeviceClient:
                     succeeded = False
 
             if cancel_event.is_set():
-                # 取消收口：撤掉可能已落盘的保守终态，改发 cancel_ack。
-                self.journal.ack_control(assignment_id, "final")
-                frame = {
-                    "type": "cancel_ack",
-                    "assignment_id": assignment_id,
-                    "lease_epoch": epoch,
-                }
-                self.journal.enqueue_control(assignment_id, "cancel", frame)
+                frame = self._queue_cancel(assignment_id, epoch)
                 await self._send_control(ws, assignment_id, "cancel", frame)
                 return
 
@@ -382,9 +379,44 @@ class DeviceClient:
             }
             self.journal.enqueue_control(assignment_id, "final", frame)
             await self._send_control(ws, assignment_id, "final", frame)
+        except asyncio.CancelledError:
+            # Session shutdown has awaited the runner's cleanup. Persist that local
+            # execution stopped so reconnect can finish final/cancel acknowledgement.
+            record = self.journal.load(assignment_id) or {}
+            if record.get("state") in ("claimed", "running"):
+                self.journal.mark(assignment_id, "failed", error="session_interrupted")
+                if cancel_event.is_set():
+                    self._queue_cancel(assignment_id, epoch)
+                else:
+                    self.journal.enqueue_control(assignment_id, "final", {
+                        "type": "assignment.final", "assignment_id": assignment_id,
+                        "lease_epoch": epoch, "succeeded": False,
+                        "summary": {"problems": ["session_interrupted"]},
+                    })
+            raise
         finally:
             self._cancel_events.pop(assignment_id, None)
             self._inflight.discard(assignment_id)
+
+    def _queue_cancel(self, assignment_id: str, epoch: int) -> dict[str, Any]:
+        self.journal.ack_control(assignment_id, "final")
+        frame = {
+            "type": "cancel_ack", "assignment_id": assignment_id, "lease_epoch": epoch,
+        }
+        self.journal.enqueue_control(assignment_id, "cancel", frame)
+        return frame
+
+    async def _handle_cancel(self, ws: Any, message: dict[str, Any]) -> None:
+        assignment_id = str(message.get("assignment_id") or "")
+        record = self.journal.load(assignment_id)
+        if not record or int(message.get("lease_epoch", 1)) != int(record.get("lease_epoch", 1)):
+            return
+        event = self._cancel_events.get(assignment_id)
+        if event is not None:
+            event.set()
+        elif record.get("state") in ("finished", "failed", "cancelled"):
+            frame = self._queue_cancel(assignment_id, int(record.get("lease_epoch", 1)))
+            await self._send_control(ws, assignment_id, "cancel", frame)
 
     async def _send_control(
         self, ws: Any, assignment_id: str, kind: str, frame: dict[str, Any]

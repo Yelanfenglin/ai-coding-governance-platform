@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from redis.exceptions import RedisError
 from sqlalchemy import text
 
 from .artifact_store import store_artifact
@@ -156,7 +157,7 @@ async def device_socket(ws: WebSocket) -> None:
 
         # 滚动发布期间拒绝新连接：PoP 验签之后才回 goaway，避免未认证探测。
         # 老测试 stub 只给三列，len 保护避免 IndexError。
-        if meta and len(meta) > 3 and bool(meta[3]):
+        if registry.draining or (meta and len(meta) > 3 and bool(meta[3])):
             await ws.send_json(
                 {"type": "goaway", "reason": "server_draining",
                  "reconnect_after_ms": 1000, "drain_timeout_seconds": 30,
@@ -169,7 +170,9 @@ async def device_socket(ws: WebSocket) -> None:
 
         async def send(payload: dict[str, Any]) -> None:
             # 与 HTTP 路由（dispatch/cancel）的推送共用同一把连接锁，避免帧交错。
-            await registry.send(str(device_id), payload)
+            if not await registry.send(str(device_id), payload, websocket=ws):
+                await _close(ws, 4001, "connection replaced or routing unavailable")
+                raise WebSocketDisconnect(code=4001)
 
         async def error(message: dict[str, Any], result: dict[str, Any]) -> None:
             # daemon 用 request_id + assignment_id 关联响应；缺任何一个都可能
@@ -215,6 +218,9 @@ async def device_socket(ws: WebSocket) -> None:
                 return
             if not isinstance(message, dict):
                 continue
+            if not await registry.renew(str(device_id), ws):
+                await _close(ws, 4001, "connection replaced or expired")
+                return
             kind = message.get("type")
             if kind == "heartbeat":
                 # 先续租再回 ack：ack 代表「本次心跳已生效」，客户端收到 ack 后
@@ -361,6 +367,8 @@ async def device_socket(ws: WebSocket) -> None:
                 await error(message, {"code": 4400, "detail": "unsupported frame type"})
     except WebSocketDisconnect:
         pass
+    except (RedisError, ConnectionError):
+        await _close(ws, 1013, "device routing unavailable")
     finally:
         if device_id is not None:
-            registry.unregister(device_id, ws)
+            await registry.unregister(device_id, ws)

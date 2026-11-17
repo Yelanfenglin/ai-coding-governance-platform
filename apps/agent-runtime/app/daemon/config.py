@@ -33,6 +33,7 @@ class DaemonConfig:
     model: str = "deepseek-flash"
     base_url: str = ""
     api_key: str = ""
+    verification: Path | None = None
 
 
 def _decode_private_key(raw: str) -> bytes:
@@ -88,4 +89,6 @@ def load_config(env: Mapping[str, str] | None = None) -> DaemonConfig:
         model=source.get("OPENAI_MODEL", "deepseek-flash"),
         base_url=source.get("OPENAI_BASE_URL", ""),
         api_key=source.get("OPENAI_API_KEY", ""),
+        verification=(Path(source["AGENT_DAEMON_VERIFICATION"])
+                      if source.get("AGENT_DAEMON_VERIFICATION") else None),
     )

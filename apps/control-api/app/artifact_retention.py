@@ -26,6 +26,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .artifact_store import KNOWN_KINDS, ArtifactPathError, artifact_path, artifact_root
 from .retention import _platform_session_factory, _run
+from .settings import settings
+from .telemetry import WorkerTelemetry
 
 CANDIDATES = text(
     """
@@ -137,10 +139,17 @@ async def run_once(
 async def run_loop(
     interval: int, limit: int, *, purge_orphans: bool, orphan_age_seconds: int
 ) -> None:
+    metrics = WorkerTelemetry("artifact_retention", interval)
+    metrics.serve(settings.worker_metrics_port)
     while True:
-        stats = await run_once(
-            limit, purge_orphans=purge_orphans, orphan_age_seconds=orphan_age_seconds
-        )
+        try:
+            stats = await run_once(
+                limit, purge_orphans=purge_orphans, orphan_age_seconds=orphan_age_seconds
+            )
+        except Exception:
+            metrics.error()
+            raise
+        metrics.record(stats)
         print(f"artifact retention: {stats}", flush=True)
         await asyncio.sleep(interval)
 
