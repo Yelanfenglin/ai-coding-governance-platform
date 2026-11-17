@@ -33,6 +33,7 @@ from .contracts import (
     Budget,
     CompactionEntry,
     CompactionWarning,
+    CompletionValidator,
     ContextCompacted,
     ContextUsageAnchor,
     FinishReason,
@@ -146,6 +147,8 @@ class RunOptions:
     context_anchor: ContextUsageAnchor | None = None
     #: 可选目标状态与轮次调度器。
     goal_driver: GoalRoundDriver | None = None
+    #: Host completion checks, with review calls charged to this same run budget.
+    completion: CompletionValidator | None = None
 
 
 @dataclass(slots=True)
@@ -193,6 +196,7 @@ async def _run_agent(options: RunOptions) -> AgentRunResult:
     usage = Usage()
     turns = 0
     steps = 0
+    completion_repairs = 0
 
     # 当前回合结束后继续处理 next-turn 输入；步骤与时间预算跨回合累计。
     started_at = options.run_control.started_at
@@ -215,6 +219,20 @@ async def _run_agent(options: RunOptions) -> AgentRunResult:
             outcome = await _run_steps(
                 options, messages, usage, turns, steps, entry_ids, memory_block, started_at, meter
             )
+            steps = outcome.steps
+            feedback = None
+            if (outcome.status == "completed" and options.completion is not None
+                    and not _has_pending_steering(options)):
+                outcome, feedback = await _check_completion(
+                    options, messages, usage, turns, steps,
+                )
+                steps = outcome.steps
+                if feedback and completion_repairs >= options.completion.max_repairs:
+                    # Model completion and host acceptance are distinct outcomes.
+                    outcome = _StepOutcome(
+                        "completed", steps, "Completion checks failed: " + feedback,
+                    )
+                    feedback = None
         except asyncio.CancelledError:
             # 取消时写入回合结束事件，保留可重放的运行边界。
             _emit(options, TurnFinished(turns, "aborted"))
@@ -223,8 +241,6 @@ async def _run_agent(options: RunOptions) -> AgentRunResult:
                 if options.goal_driver is not None:
                     await options.goal_driver.after_turn("aborted")
             raise
-        steps = outcome.steps
-
         _emit(options, TurnFinished(turns, outcome.status))
         await _append(options, TurnEndEntry(turns, outcome.status, _now()))
         if options.goal_driver is not None:
@@ -246,17 +262,77 @@ async def _run_agent(options: RunOptions) -> AgentRunResult:
                 error=outcome.error,
             )
 
+        if feedback:
+            await _commit_message(options, messages, turns, steps, Message(
+                "user", "[宿主交付检查未通过]\n" + feedback
+                + "\n按实际依据修复工程或说明，再提交。保留用户原需求和修改边界，不修改验收器。",
+                source={"kind": "completion-check"},
+            ), entry_ids)
+            completion_repairs += 1
+            continue
+
         if options.goal_driver is not None and options.inbox is not None:
             followup = await options.goal_driver.reserve(options.inbox)
             if followup is not None:
                 options.inbox.followup(followup)
         if options.inbox is None or not options.inbox.has_pending:
             return AgentRunResult(
-                status="completed", messages=messages, turns=turns, steps=steps, usage=usage
+                status="completed", messages=messages, turns=turns, steps=steps, usage=usage,
+                error=outcome.error,
             )
 
 
 # --- step 循环 ----------------------------------------------------------------
+
+
+async def _check_completion(options, messages, usage, turn, steps):
+    """Host checks and bounded reviewer correction; task repair stays in the outer loop."""
+    validator = options.completion
+    try:
+        completed, prepared = await _await_or_cancel(
+            options, asyncio.ensure_future(validator.prepare(messages)),
+        )
+        if not completed:
+            return _StepOutcome("aborted", steps), None
+        feedback, request = prepared
+        if feedback or request is None:
+            return _StepOutcome("completed", steps), feedback
+        def review_event(event):
+            # Internal review text is evidence, not a user-facing assistant answer.
+            hidden = (AssistantTextDelta, AssistantReasoningDelta, AssistantTurnEvent)
+            if not isinstance(event, hidden):
+                _emit(options, event)
+
+        review_options = replace(options, session=None, goal_driver=None, on_event=review_event)
+        while True:
+            reason = _budget_reason(options, steps, options.run_control.started_at)
+            if reason is not None:
+                return _StepOutcome("budget_exceeded", steps, reason), None
+            options.run_control.steps += 1
+            steps += 1
+            _emit(options, StepStarted(turn, steps))
+            await _append(options, StepStartEntry(turn, steps, _now()))
+            review_usage = Usage()
+            request = replace(request, cancelled=_cancel_probe(options))
+            try:
+                reply = await _request_with_retry(review_options, [], turn, steps, request)
+                if reply is None:
+                    return _StepOutcome("aborted", steps), None
+                review_usage.add(reply.usage)
+                usage.add(reply.usage)
+                options.run_control.usage.add(reply.usage)
+                decision = validator.finish(reply)
+            finally:
+                await _end_step(options, turn, steps, review_usage)
+            if decision.review_request is None:
+                return _StepOutcome("completed", steps, decision.error), decision.feedback
+            request = decision.review_request
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        text = "Completion validation error: " + _error_text(exc)
+        _emit(options, RunError(text))
+        return _StepOutcome("error", steps, text), None
 
 
 async def _build_memory_block(options: RunOptions, turn: int) -> Message | None:

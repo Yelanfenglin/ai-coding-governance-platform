@@ -135,3 +135,22 @@ def test_sequence_compile_error_is_not_reported_as_a_behavior_difference(
     assert not report["passed"] and report["status"] == "error"
     assert report["counterexample"] is None
     assert "target compilation failed" in report["error"]
+
+
+def test_sequence_case_scores_a_regression_the_fixed_harness_misses(migrated_project, tmp_path):
+    pytest.importorskip("hypothesis")
+    from evaluation.runner import check_project
+
+    case = (Path(__file__).resolve().parents[1]
+            / "evaluation/cases/chip_migration_adc_sequences.json")
+    assert check_project(case, migrated_project, tmp_path / "case-good")["passed"]
+    module = migrated_project / "target/modules/demo_adc0.c"
+    module.write_text(text(module).replace("g_adc0_state != DEMO_ADC0_BUSY",
+                                          "g_adc0_state == DEMO_ADC0_READY"), encoding="utf-8")
+    assert check(migrated_project, tmp_path / "fixed-only")["passed"]
+    verdict = check_project(case, migrated_project, tmp_path / "case-bad")
+    assert not verdict["passed"]
+    command = next(row for row in verdict["checks"]
+                   if row["id"] == "shared_behavior_and_target_regression")
+    assert "adc_sequence_differential" in command["stdout"]
+    assert "difference_found" in command["stdout"]

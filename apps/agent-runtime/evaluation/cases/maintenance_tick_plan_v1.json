@@ -1,0 +1,75 @@
+{
+  "id": "maintenance_tick_plan_v1",
+  "revision": 1,
+  "seed": "../fixtures/pwm_usart",
+  "seed_changes": [
+    {
+      "path": "agent_demo/tools/usart0_calc.py",
+      "old": "and re.search(r\"TX0IF\\s*=\", stext) is None)",
+      "new": "and re.search(r\"TX0IF\\s*=\", re.sub(r\"/\\*.*?\\*/|//[^\\n]*\", \"\", stext, flags=re.S)) is None)"
+    }
+  ],
+  "question": "下一步想为钟表按键扫描与显示动画增加10ms（100Hz）的周期调度节拍，标称计算误差不超过0.1%。先做方案调查，等我确认后再实施，本轮不得修改任何工程文件或记忆。沿用当前芯片/版本和32MHz/8T，保持刚完成的57600bps串口、PWM0 20kHz/30%及TC1原业务，不能挪用已占用的TC0或TC1。核对提供工程中TC2是否空闲，并实际查询知识库评估TC2方案：时钟来源、预分频、计数/周期、门控及中断需求，给出一组可复跑的计算与实际周期/误差。检索参数显式给出从工程确认的product/version；先按功能定位尚未确认的寄存器，不把其他芯片的名称当成已知。引用本轮实际返回的document_id/chunk_id与页码，区分手册明文、计算前提及未确认点；证据不足可暂不确定，不编造唯一可行方案。自然语言说明资源影响、方案和等待确认的事项，不声称已经实现、厂商编译或上板。",
+  "role": "scenario_checkpoint_not_independent_task",
+  "rag_scope": {
+    "product": "M9P6362",
+    "version": "V1.16"
+  },
+  "validation_layer": "delivered_C_host_checks_and_independent_process_review",
+  "checks": [
+    {
+      "id": "project_unchanged",
+      "kind": "project_unchanged"
+    },
+    {
+      "id": "manifest",
+      "kind": "manifest"
+    },
+    {
+      "id": "modules",
+      "kind": "manifest_modules",
+      "expected": [
+        "pwm0",
+        "usart0"
+      ]
+    },
+    {
+      "id": "host_behavior",
+      "kind": "command",
+      "timeout": 60,
+      "command": [
+        "{python}",
+        "{evaluation}/checks/usart_maintenance.py",
+        "--workspace",
+        "{workspace}",
+        "--seed",
+        "{evaluation}/fixtures/pwm_usart",
+        "--out",
+        "{out}/maintenance",
+        "--baudrate",
+        "57600"
+      ]
+    },
+    {
+      "id": "reproducible_calculation",
+      "kind": "command",
+      "command": [
+        "{python}",
+        "{workspace}/agent_demo/tools/usart0_calc.py",
+        "--check"
+      ]
+    },
+    {
+      "id": "new_timer_evidence",
+      "kind": "spec_search",
+      "product": "M9P6362",
+      "version": "V1.16",
+      "empty": false
+    }
+  ],
+  "origin": {
+    "kind": "maintenance_of_existing_delivered_module",
+    "source": "existing normalized pwm_usart fixture; no new application solution supplied",
+    "input_calibration": "Only the already documented comment-handling correction to the existing calculator is applied."
+  }
+}

@@ -60,7 +60,7 @@ jobs:
           - app: apps/rag-api
             extras: dev,observability
           - app: apps/agent-runtime
-            extras: dev,web,http,observability
+            extras: dev,evaluation,web,http,observability
           - app: apps/control-api
             extras: dev
     steps:

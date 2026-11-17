@@ -246,7 +246,7 @@ async def test_model_completed_does_not_override_failed_host_verification(tmp_pa
     config.write_text(json.dumps({"command": ["{python}", "-c", "raise SystemExit(7)"]}))
     workspace = tmp_path / "project"
     workspace.mkdir()
-    app = create_app(options(workspace, "--verification", str(config)))
+    app = create_app(options(workspace, "--verification", str(config), "--completion-repairs", "0"))
     monkeypatch.setattr(cli, "OpenAiCompatibleProvider", lambda **_: Provider([final("done")]))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                  base_url="http://127.0.0.1") as client:

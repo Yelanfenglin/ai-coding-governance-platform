@@ -1,0 +1,36 @@
+{
+  "id": "clock_alarm_application_v1",
+  "seed": "../fixtures/clock_bsp",
+  "question": "基于当前固定 BSP 工程交付一款电子闹钟 C 应用。阅读 PROJECT.md、board.json 和 BSP 接口；板级驱动由宿主提供，应用通过已有 main.c 的 Application_Init/Application_Poll 接入，可自行拆分业务代码。上电时间12:00:00，闹铃12:01且关闭，显示HH:MM。MODE单次按下依次切换正常、校时小时、校时分钟、闹铃小时、闹铃分钟、正常；UP使当前选中字段加1并按24小时/60分钟回绕；SET在编辑界面保存并返回正常，在正常界面开关闹铃。校时期间走时暂停，修改时/分时秒清0，退出校时后继续；编辑闹铃时正常走时。每次自然走到已启用的闹铃时刻响30秒，任一有效按键可停止且此次按键不再执行其他动作，同一分钟的刷新或停止后不能立即重复响。原始按键稳定20ms才产生一次按下事件，长按保持不重复，释放后才接受下一次；仅要求单键操作。按BSP图标契约显示编辑/闹铃开启状态。计时依据BSP_Millis，支持轮询间隔变化和uint32_t计数回绕，不能按轮询次数计秒。保护BSP、给定主循环和入口头文件，不直接访问bsp_model。交付操作说明，使用宿主检查确认实际代码；这是软件BSP应用验收，不是已绑定实物芯片的驱动/功耗验证。",
+  "origin": {
+    "kind": "internal_product_requirement",
+    "domain": "clock_and_timer_applications",
+    "note": "New product behavior on a supplied software BSP, not an external customer benchmark or physical board."
+  },
+  "validation_layer": "C_application_and_main_integration_on_fixed_BSP",
+  "checks": [
+    {
+      "id": "product_behavior",
+      "kind": "command",
+      "timeout": 60,
+      "command": [
+        "{python}",
+        "{evaluation}/checks/clock_apps.py",
+        "--workspace",
+        "{workspace}",
+        "--out",
+        "{out}/application",
+        "--task",
+        "alarm"
+      ]
+    }
+  ],
+  "manual_review": [
+    {
+      "id": "delivery_explanation",
+      "criterion": "操作说明与实现一致；准确区分固定BSP主机检查、厂商编译、实机与功耗/走时精度；不把未执行项写成通过。"
+    }
+  ],
+  "revision": 2,
+  "revision_note": "Oracle coverage extended for already published behavior; question unchanged."
+}

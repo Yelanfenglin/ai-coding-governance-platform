@@ -108,7 +108,7 @@ int adc_test(int mode) {
 '''
 
 
-def build_checker():
+def build_checker(adc_test: str = ADC_TEST):
     original = (ROOT / "evaluation/checks/firmware.py").read_text(encoding="utf-8")
     source = original
 
@@ -141,7 +141,7 @@ def build_checker():
           '             "adc_init", "adc_busy_nonblocking", "adc_results")')
     namespace = {"__file__": str(ROOT / "evaluation/checks/firmware.py"),
                  "__name__": "adc_oracle", "EXTRA_HEADER": HEADER,
-                 "EXTRA_REGISTERS": REGISTERS, "EXTRA_ADC_TEST": ADC_TEST}
+                 "EXTRA_REGISTERS": REGISTERS, "EXTRA_ADC_TEST": adc_test}
     exec(compile(source, "frozen_firmware_oracle_with_adc.py", "exec"), namespace)
     return namespace["main"]
 

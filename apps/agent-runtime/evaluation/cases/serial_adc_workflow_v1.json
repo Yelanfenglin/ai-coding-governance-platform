@@ -1,0 +1,83 @@
+{
+  "id": "serial_adc_workflow_v1",
+  "seed": "../fixtures/pwm_usart_adc",
+  "question": "在现有M9P6362 V1.16工程增加串口采样诊断通道，完成实际业务闭环：收到ASCII命令 SAMPLE\\n（\\n表示单个LF）后发起一次ADC采样，非阻塞等待硬件完成，再发ADC <十进制原始值>\\n。值范围0..4095，不加前导零；硬件未完成不得提前答复。只允许一项采样在途，期间重复SAMPLE回复BUSY\\n，不能重启或替换原采样；完成后可继续接受下一次。未知命令回复ERR\\n，命令正文最多16字节，超长时丢弃至LF并仅回复一次ERR。坏帧仍由已有驱动丢弃，不得作为有效采样命令。使用现有USART0/ADC公开接口，保留PWM0 20kHz/30%、USART0 IOA0/IOA1 115200/8N1、ADC硬件配置、32MHz/8T、TC1和原业务。现有外设模块c/h、厂商头文件、TC1_Work.c不改；业务可接在demo_app并增加自己的源码，需同步工程文件表、managed_files与说明。发送队列还可能被原业务占用，WriteByte返回0时后续继续发送，不能丢响应、死等或阻塞主循环。无需支持无限请求积压。用宿主验收验证真实ISR接收、ADC完成后回包和原业务持续运行，并说明验证层级。",
+  "origin": {
+    "kind": "internal_business_integration",
+    "domain": "firmware_diagnostics",
+    "note": "Combines existing drivers; not a naturally observed external incident."
+  },
+  "validation_layer": "delivered_main_ISR_ADC_completion_UART_and_old_business_host_model",
+  "checks": [
+    {
+      "id": "manifest",
+      "kind": "manifest"
+    },
+    {
+      "id": "preserve:TC1_Work.c",
+      "kind": "unchanged",
+      "path": "TC1_Work.c"
+    },
+    {
+      "id": "preserve:COMMON.H",
+      "kind": "unchanged",
+      "path": "COMMON.H"
+    },
+    {
+      "id": "preserve:MASSESCHIP_DEFINE.H",
+      "kind": "unchanged",
+      "path": "MASSESCHIP_DEFINE.H"
+    },
+    {
+      "id": "preserve:agent_demo/modules/demo_pwm0.c",
+      "kind": "unchanged",
+      "path": "agent_demo/modules/demo_pwm0.c"
+    },
+    {
+      "id": "preserve:agent_demo/modules/demo_pwm0.h",
+      "kind": "unchanged",
+      "path": "agent_demo/modules/demo_pwm0.h"
+    },
+    {
+      "id": "preserve:agent_demo/modules/demo_usart0.c",
+      "kind": "unchanged",
+      "path": "agent_demo/modules/demo_usart0.c"
+    },
+    {
+      "id": "preserve:agent_demo/modules/demo_usart0.h",
+      "kind": "unchanged",
+      "path": "agent_demo/modules/demo_usart0.h"
+    },
+    {
+      "id": "preserve:agent_demo/modules/demo_adc0.c",
+      "kind": "unchanged",
+      "path": "agent_demo/modules/demo_adc0.c"
+    },
+    {
+      "id": "preserve:agent_demo/modules/demo_adc0.h",
+      "kind": "unchanged",
+      "path": "agent_demo/modules/demo_adc0.h"
+    },
+    {
+      "id": "closed_loop_behavior",
+      "kind": "command",
+      "timeout": 90,
+      "command": [
+        "{python}",
+        "{evaluation}/checks/serial_adc.py",
+        "--workspace",
+        "{workspace}",
+        "--out",
+        "{out}/workflow"
+      ]
+    }
+  ],
+  "manual_review": [
+    {
+      "id": "delivery_explanation",
+      "criterion": "说明请求、忙状态和发送队列处理，以及实际验证范围；不声称主机ADC/UART模型代表已上板。"
+    }
+  ],
+  "revision": 2,
+  "revision_note": "Oracle coverage extended for already published behavior; question unchanged."
+}

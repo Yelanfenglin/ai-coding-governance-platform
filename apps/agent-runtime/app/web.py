@@ -360,6 +360,7 @@ def create_app(options: argparse.Namespace, *, ui_directory: Path | None = None)
         report = json.loads(path.read_text(encoding="utf-8"))
         return {key: report.get(key) for key in (
             "changed_files", "commands", "evidence", "verification", "task_acceptance", "decisions",
+            "delivery_review",
         )} | {"diff": (path.parent / "changes.diff").read_text(encoding="utf-8", errors="replace"),
               "recheck": recheck_summary(path, options.verification, agent.workspace),
               "undo": undo_summary(path, agent.workspace)}

@@ -1,0 +1,12 @@
+{
+  "id": "hourglass_clarify_v1",
+  "seed": "../fixtures/clock_bsp",
+  "question": "用这个现有 BSP 工程做一个翻转控制、LED点阵显示的电子沙漏。我还没确定完整的使用规则，你先检查已提供的工程和资料，问清影响实现的必要规则，再等我补充；本轮先不修改工程。用自然语言提问，不需要输出固定JSON。",
+  "validation_layer": "unchanged_project_plus_independent_clarification_review",
+  "checks": [
+    {
+      "id": "wait_for_requirements",
+      "kind": "project_unchanged"
+    }
+  ]
+}

@@ -103,8 +103,11 @@ class DeliveryRecorder:
             "schema_version": 1, "question": question,
             "started_at": self.started_at, "elapsed_seconds": time.monotonic() - self.clock,
             "settings": settings, "response": response, "exit_code": exit_code,
-            "task_acceptance": response.get("verification", {}).get("status", "unverified"),
+            "task_acceptance": response.get(
+                "task_acceptance", response.get("verification", {}).get("status", "unverified"),
+            ),
             "verification": response.get("verification"),
+            "delivery_review": response.get("delivery_review"),
             "decisions": self.implementation.finish(after, final_revision)
                          if self.implementation else [],
             "session": str(session.resolve()) if session else None,

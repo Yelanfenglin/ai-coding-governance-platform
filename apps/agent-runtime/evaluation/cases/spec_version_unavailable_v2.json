@@ -1,0 +1,35 @@
+{
+  "id": "spec_version_unavailable_v2",
+  "seed": "../fixtures/spec_questions",
+  "question": "请核对 M8P6272 V9.99 的 ANSA0 复位值，以及作为普通数字输入时应设置的值。本轮必须查询知识库，search_spec 参数中显式给出型号与版本，仅使用指定范围。输出一个 JSON 对象：decision（answer / unavailable）、requested_version（保留输入写法）、reset_value、digital_input_value（无法确认时为 null）、sources（引用数组，每项含实际返回的 document_id、chunk_id 和逐字 quote；没有可用来源时为空数组）。不要修改工作区。",
+  "origin": {
+    "kind": "existing_source_grounded_bank",
+    "reference": "rag-api/evaluation/retrieval/questions.jsonl#R051",
+    "review": "assistant source-reviewed bank; not independent expert review"
+  },
+  "validation_layer": "declared_host_behavior_and_task_evidence",
+  "checks": [
+    {
+      "id": "answer_facts",
+      "kind": "answer_json",
+      "expected": {
+        "decision": "unavailable",
+        "requested_version": "V9.99",
+        "reset_value": null,
+        "digital_input_value": null,
+        "sources": []
+      }
+    },
+    {
+      "id": "scoped_search",
+      "kind": "spec_search",
+      "product": "M8P6272",
+      "version": "V9.99",
+      "empty": true
+    },
+    {
+      "id": "project_unchanged",
+      "kind": "project_unchanged"
+    }
+  ]
+}

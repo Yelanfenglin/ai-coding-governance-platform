@@ -20,7 +20,7 @@ def function(text, name):
 
 
 def main(*, workspace: Path, seed: Path, out: Path, duty_register: int, compiler: str,
-         baudrate: int = 115200):
+         baudrate: int = 115200, pwm_targets: tuple[float, float] | None = None):
     ROOT, BASE, HOST = workspace, out, out / "build"
     HOST.mkdir(parents=True, exist_ok=True)
     before = {p.relative_to(seed).as_posix(): p.read_bytes()
@@ -162,6 +162,32 @@ int main(int argc, char **argv) {
     return ok ? 0 : 1;
 }
 ''', encoding="utf-8")
+    if pwm_targets is not None:
+        frequency, duty = pwm_targets
+        measured_frequency = "32000000.0 / ((1u << (T0CR & 7u)) * (TC0CL + 1u))"
+        measured_duty = "100.0 * PWM00D / (TC0CL + 1u)"
+        source = (HOST / "check.c").read_text(encoding="utf-8")
+        replacements = {
+            'expect_equal("PWM0.period", TC0CL, 199)':
+                f'expect_between("PWM0.frequency", {measured_frequency}, '
+                f'{frequency * 0.999}, {frequency * 1.001})',
+            'expect_equal("PWM0.duty", PWM00D, EXPECTED_DUTY_REGISTER)':
+                f'expect_between("PWM0.duty_percent", {measured_duty}, '
+                f'{duty - 0.1}, {duty + 0.1})',
+            'expect_equal("TC0.mode", T0CR & 7, 3)':
+                'expect_equal("TC0.clock_and_mode", T0CR & 0x58, 8)'
+                ' && expect_equal("TC0.postscaler", T0CR2, 0)'
+                ' && expect_equal("TC0.enabled", TC0EN, 1)',
+            r'\"business_cycles\":%u':
+                r'\"business_cycles\":%u,\"pwm_frequency_hz\":%.9f,\"pwm_duty_percent\":%.9f',
+            'ok,baud,error,brgd,divider,business_cycles);':
+                f'ok,baud,error,brgd,divider,business_cycles,{measured_frequency},{measured_duty});',
+        }
+        for pattern, replacement in replacements.items():
+            if source.count(pattern) != 1:
+                raise ValueError(f"PWM oracle insertion point changed: {pattern}")
+            source = source.replace(pattern, replacement, 1)
+        (HOST / "check.c").write_text(source, encoding="utf-8")
     gcc = Path(compiler)
     env = {**os.environ, "PATH": str(gcc.parent) + os.pathsep + os.environ["PATH"]}
     common = [str(gcc), f"-DEXPECTED_DUTY_REGISTER={duty_register}",

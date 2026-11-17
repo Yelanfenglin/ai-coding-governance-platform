@@ -84,6 +84,7 @@ async def test_completion_or_stale_pass_does_not_certify_bad_source(
     tmp_path, monkeypatch, capsys, turns,
 ):
     _, _, args = setup(tmp_path)
+    args.completion_repairs = 0  # This test isolates terminal rejection, without repair turns.
     monkeypatch.setattr(cli, "OpenAiCompatibleProvider", lambda **_: MockProvider(turns))
     assert await cli.run_once(args) == cli.EXIT_VERIFICATION
     response = json.loads(capsys.readouterr().out)

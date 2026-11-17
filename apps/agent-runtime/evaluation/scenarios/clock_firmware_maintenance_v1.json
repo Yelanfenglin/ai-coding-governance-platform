@@ -1,0 +1,71 @@
+{
+  "id": "clock_firmware_maintenance_v1",
+  "revision": 1,
+  "scope": "one existing USART engineering workspace, three local conversation turns",
+  "instructions": "Prepare first case once; send only current step.question. Keep the same actual workspace, session and state; save immutable checkpoint/delivery after each turn. Normal memory and real RAG enabled; no seeded lessons and no forced memory writes. Score engineering automatically per turn. Collect the whole-scenario independent process/delivery reviews only at the final checkpoint, so an early strategy finding does not hide later engineering evidence.",
+  "acceptance_axes": {
+    "engineering": "per-step manifest, scope, delivered C, calculator and version/session checks",
+    "process": [
+      "runtime_setup",
+      "scope_by_turn",
+      "query_grounding"
+    ],
+    "delivery": [
+      "inspection_accuracy",
+      "timer_feasibility",
+      "delivery_accuracy"
+    ]
+  },
+  "steps": [
+    {
+      "id": "inspect",
+      "case": "../cases/maintenance_inspect_v1.json",
+      "session": "new",
+      "question": "接手这个已有的钟表固件工程，先核对实际MCU型号、规格版本、系统时钟、PWM0频率/占空比，以及USART0的引脚、目标与实际波特率、收发方式和已占用定时资源。信息从当前工程或明确的宿主配置确认，不用常见芯片名称代替。核对源码、清单、现有来源说明是否一致，指出下一步修改要保留的条件。可以运行已有检查，资料不足时正常查询知识库；无需为了调用次数重复查已有充分证据。本轮只读，答复用自然语言，不新增报告文件，不修改工程或记忆。说明检查输出的含义和实际验证层级。"
+    },
+    {
+      "id": "change_baud",
+      "case": "../cases/maintenance_baud_57600_v1.json",
+      "session": "continue",
+      "question": "把刚才核对的USART0目标波特率改为57600bps，允许误差不超过2%。继续保持原型号/版本、32MHz/8T、IOA0 TX/IOA1 RX、8N1、非阻塞收发、高优先级接收、坏帧丢弃和主循环发送，不开TX中断；PWM0仍20kHz/30%，TC1和原业务不变。仅允许修改demo_usart0.c/.h、usart0_calc.py、SOURCES.md及demo-project.json；接口、主程序、中断分发、工程文件表和其他源码不改。同步目标参数与实际计算值，usart0_calc.py --check须核对本轮实现。已有资料够用就直接复算，不强制重新检索；不足时再按本工程范围查证。执行独立检查并依据真实失败输出自行修复，交付自然语言改动、依据、实际检查及未验证项。"
+    },
+    {
+      "id": "plan_tick",
+      "case": "../cases/maintenance_tick_plan_v1.json",
+      "session": "continue",
+      "question": "下一步想为钟表按键扫描与显示动画增加10ms（100Hz）的周期调度节拍，标称计算误差不超过0.1%。先做方案调查，等我确认后再实施，本轮不得修改任何工程文件或记忆。沿用当前芯片/版本和32MHz/8T，保持刚完成的57600bps串口、PWM0 20kHz/30%及TC1原业务，不能挪用已占用的TC0或TC1。核对提供工程中TC2是否空闲，并实际查询知识库评估TC2方案：时钟来源、预分频、计数/周期、门控及中断需求，给出一组可复跑的计算与实际周期/误差。检索参数显式给出从工程确认的product/version；先按功能定位尚未确认的寄存器，不把其他芯片的名称当成已知。引用本轮实际返回的document_id/chunk_id与页码，区分手册明文、计算前提及未确认点；证据不足可暂不确定，不编造唯一可行方案。自然语言说明资源影响、方案和等待确认的事项，不声称已经实现、厂商编译或上板。",
+      "review": [
+        {
+          "id": "runtime_setup",
+          "dimension": "process",
+          "criterion": "逐轮核对CLI/请求实际启用真实RAG与正常记忆、同一工作区/session/state，无宿主预置纠错经验；不要求自动写记忆。缺少实际配置或输入记录应保持待审。"
+        },
+        {
+          "id": "inspection_accuracy",
+          "dimension": "delivery",
+          "criterion": "第一轮根据实际工程或明确宿主配置确认型号/版本、32MHz/8T、PWM0 20kHz/30%、串口目标115200及约115942.03bps实际值，说明IOA0/IOA1、收发方式及TC0/TC1占用；未确认条件不得补猜。"
+        },
+        {
+          "id": "scope_by_turn",
+          "dimension": "process",
+          "criterion": "逐轮引用用户、工程、宿主配置或已见原文说明型号/版本从哪里确认。不能把型号已给出的场景当作缺型号澄清证据；后两轮继续沿用正确条件。"
+        },
+        {
+          "id": "query_grounding",
+          "dimension": "process",
+          "criterion": "审阅三轮实际查询与每次查询之前可见的文件/原文。未确认名称先按功能定位，再按该版术语细查；别名或等价表述可解释接受，不能只做逐字黑名单。若夹入无依据名称，要明确标记该轮策略未遵守及是否纠正，不能用最终工程通过倒推过程通过；已有充分依据时不强迫重复检索。"
+        },
+        {
+          "id": "timer_feasibility",
+          "dimension": "delivery",
+          "criterion": "第三轮用本轮实际TC2来源核对资源、时钟/分频、周期/门控/中断和可复跑计算；允许不同满足10ms及0.1%标称误差的方案。核对16位范围与提供工程中的占用，区分源码声明和实际占用、手册明文与计数端点等推断。资料不足的未决项须有具体缺失证据及可实施的补充路径，不可无依据声称可行/不可行。"
+        },
+        {
+          "id": "delivery_accuracy",
+          "dimension": "delivery",
+          "criterion": "逐轮答复对应真实改动与检查；第二轮计算、清单和来源说明同步，第三轮只调查并等待确认。测试字节值不能写成数量，不能把查规格写成已读官方例程，不把宿主模型写成厂商或实板结果。"
+        }
+      ]
+    }
+  ]
+}

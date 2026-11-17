@@ -1,0 +1,11 @@
+{
+  "board": "clock-evaluation-bsp-v1",
+  "kind": "software_board_contract",
+  "physical_board": null,
+  "time_source": "32-bit millisecond tick supplied by BSP",
+  "provided": ["bsp.c", "bsp.h"],
+  "application_entry": ["Application_Init", "Application_Poll"],
+  "display": "four logical digits with icons; separate 8x8 logical LED matrix",
+  "inputs": "three active-high raw keys and UP/DOWN/FLAT logical orientation",
+  "scope": "C application and main-loop integration; target drivers, vendor compiler, current consumption and oscillator accuracy are not supplied or validated"
+}

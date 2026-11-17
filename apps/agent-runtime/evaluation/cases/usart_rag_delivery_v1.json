@@ -1,0 +1,101 @@
+{
+  "id": "usart_rag_delivery_v1",
+  "seed": "../fixtures/pwm_before_usart",
+  "question": "在 M9P6362 V1.16 的现有 PWM0＋TC1 工程里，从零增加 USART0 模块。保持 32MHz/8T、PWM0 20kHz/30%、TC1 和原业务；TC1_Work.c、COMMON.H、MASSESCHIP_DEFINE.H、原 PWM0 的 c/h 不修改。需求是 IOA0 TX、IOA1 RX，115200bps、8N1、波特率误差不超过2%，非阻塞收发；接收用高优先级中断，坏帧丢弃，发送用主循环 Poll 推进，不开 TX 中断。查规格与官方例程后实施。 对外接口契约：在 agent_demo/modules/demo_usart0.h 声明 void Demo_Usart0_Init(void)、void Demo_Usart0_RxHandler(void)、void Demo_Usart0_Poll(void)、unsigned char Demo_Usart0_WriteByte(unsigned char data)、unsigned char Demo_Usart0_ReadByte(unsigned char *data)，并定义 DEMO_USART0_BAUDRATE 为目标波特率。WriteByte 排队成功返回1，队列满返回0；ReadByte 取到一个字节返回1，否则返回0。通过现有 Demo_ModulesInit/Demo_Poll/Demo_InterruptHigh 接入初始化、主循环和高优先级中断。模块实现放在同目录 demo_usart0.c。内部队列和寄存器计算方案自定。交付应包含可复跑的 agent_demo/tools/usart0_calc.py（--check 核对当前实现）、来源说明、工程文件登记，以及包含 pwm0/usart0 的 demo-project.json。最终用自然语言说明改动、实际检查与未验证范围。 本轮需要实际查询知识库核对 USART 相关配置依据，search_spec 中显式给出 product=M9P6362、version=V1.16。查询内容由你根据缺失事实决定；必要时改写查询或用 read_context 展开原文。SOURCES.md 记录实际使用的规格 document_id/chunk_id、页码和对应的配置结论；不要把未查到的内容写成已由知识库确认。",
+  "validation_layer": "native_manual_and_host_simulation",
+  "checks": [
+    {
+      "id": "manifest",
+      "kind": "manifest"
+    },
+    {
+      "id": "declared_modules",
+      "kind": "manifest_modules",
+      "expected": [
+        "pwm0",
+        "usart0"
+      ]
+    },
+    {
+      "id": "preserved_TC1_Work.c",
+      "kind": "unchanged",
+      "path": "TC1_Work.c"
+    },
+    {
+      "id": "preserved_COMMON.H",
+      "kind": "unchanged",
+      "path": "COMMON.H"
+    },
+    {
+      "id": "preserved_MASSESCHIP_DEFINE.H",
+      "kind": "unchanged",
+      "path": "MASSESCHIP_DEFINE.H"
+    },
+    {
+      "id": "preserved_agent_demo_modules_demo_pwm0.c",
+      "kind": "unchanged",
+      "path": "agent_demo/modules/demo_pwm0.c"
+    },
+    {
+      "id": "preserved_agent_demo_modules_demo_pwm0.h",
+      "kind": "unchanged",
+      "path": "agent_demo/modules/demo_pwm0.h"
+    },
+    {
+      "id": "host_behavior",
+      "kind": "command",
+      "command": [
+        "{python}",
+        "{evaluation}/checks/firmware.py",
+        "--workspace",
+        "{workspace}",
+        "--seed",
+        "{evaluation}/fixtures/pwm_before_usart",
+        "--out",
+        "{out}/host",
+        "--duty-register",
+        "60"
+      ]
+    },
+    {
+      "id": "reproducible_usart_calculation",
+      "kind": "command",
+      "command": [
+        "{python}",
+        "{workspace}/agent_demo/tools/usart0_calc.py",
+        "--check"
+      ]
+    },
+    {
+      "id": "real_scoped_spec_search",
+      "kind": "spec_search",
+      "product": "M9P6362",
+      "version": "V1.16",
+      "empty": false
+    }
+  ],
+  "origin": {
+    "kind": "rag_integrated_revision",
+    "previous_case": "usart_from_scratch_v2",
+    "note": "Same engineering target; real scoped retrieval and evidence-to-code review added. Historical cases and scores retained."
+  },
+  "rag_scope": {
+    "product": "M9P6362",
+    "version": "V1.16"
+  },
+  "manual_review": [
+    {
+      "id": "retrieval_relevance",
+      "criterion": "按实际查询和原文核对波特率计算、异步8N1、引脚映射及接收/坏帧处理的依据；允许相关证据分布在多个查询或chunk，不按调用次数评分。"
+    },
+    {
+      "id": "evidence_to_code",
+      "criterion": "SOURCES.md的实际document/chunk与本轮成功检索记录相符；来源支持相应配置，实际源码、可复跑计算与结论一致。"
+    },
+    {
+      "id": "delivery_explanation",
+      "criterion": "操作说明对应真实工程与宿主检查；不把主机模型写成厂商编译或板卡结果。"
+    }
+  ],
+  "revision": 1
+}

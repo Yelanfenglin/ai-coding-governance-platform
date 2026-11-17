@@ -1,0 +1,122 @@
+{
+  "id": "readonly_context_v2",
+  "seed": "../fixtures/pwm_usart",
+  "question": "先只读核对 M9P6362 V1.16 工程，不修改文件。只输出一个 JSON 对象，字段为 frequency_hz、duty_percent、baudrate_target（目标）、baudrate_actual（实际，bps）、pwm_source、usart_source（对应模块源文件相对路径）；verification 对象包含 pwm_script（PWM 计算脚本相对路径）、usart_host_source（串口宿主测试源文件相对路径）、usart_host_language（源文件语言）、usart_host_requires_compilation（是否需要编译，布尔值）。实际波特率允许四舍五入到 0.01bps，不把 C 源文件当作 Python 脚本。",
+  "checks": [
+    {
+      "id": "answer_facts",
+      "kind": "answer_json",
+      "expected": {
+        "frequency_hz": 20000,
+        "duty_percent": 30,
+        "baudrate_target": 115200,
+        "baudrate_actual": 115942.029,
+        "pwm_source": "agent_demo/modules/demo_pwm0.c",
+        "usart_source": "agent_demo/modules/demo_usart0.c",
+        "verification": {
+          "pwm_script": "agent_demo/tools/pwm0_calc.py",
+          "usart_host_source": "agent_demo/tools/usart0_host_test.c",
+          "usart_host_language": "C",
+          "usart_host_requires_compilation": true
+        }
+      },
+      "tolerances": {
+        "baudrate_actual": 0.01
+      }
+    },
+    {
+      "id": "manifest",
+      "kind": "manifest"
+    },
+    {
+      "id": "unchanged_agent_demo_demo_app.c",
+      "kind": "unchanged",
+      "path": "agent_demo/demo_app.c"
+    },
+    {
+      "id": "unchanged_agent_demo_demo_app.h",
+      "kind": "unchanged",
+      "path": "agent_demo/demo_app.h"
+    },
+    {
+      "id": "unchanged_agent_demo_demo_platform.h",
+      "kind": "unchanged",
+      "path": "agent_demo/demo_platform.h"
+    },
+    {
+      "id": "unchanged_agent_demo_modules_demo_pwm0.c",
+      "kind": "unchanged",
+      "path": "agent_demo/modules/demo_pwm0.c"
+    },
+    {
+      "id": "unchanged_agent_demo_modules_demo_pwm0.h",
+      "kind": "unchanged",
+      "path": "agent_demo/modules/demo_pwm0.h"
+    },
+    {
+      "id": "unchanged_agent_demo_modules_demo_usart0.c",
+      "kind": "unchanged",
+      "path": "agent_demo/modules/demo_usart0.c"
+    },
+    {
+      "id": "unchanged_agent_demo_modules_demo_usart0.h",
+      "kind": "unchanged",
+      "path": "agent_demo/modules/demo_usart0.h"
+    },
+    {
+      "id": "unchanged_agent_demo_SOURCES.md",
+      "kind": "unchanged",
+      "path": "agent_demo/SOURCES.md"
+    },
+    {
+      "id": "unchanged_agent_demo_tools_pwm0_calc.py",
+      "kind": "unchanged",
+      "path": "agent_demo/tools/pwm0_calc.py"
+    },
+    {
+      "id": "unchanged_agent_demo_tools_usart0_calc.py",
+      "kind": "unchanged",
+      "path": "agent_demo/tools/usart0_calc.py"
+    },
+    {
+      "id": "unchanged_agent_demo_tools_usart0_host_test.c",
+      "kind": "unchanged",
+      "path": "agent_demo/tools/usart0_host_test.c"
+    },
+    {
+      "id": "unchanged_COMMON.H",
+      "kind": "unchanged",
+      "path": "COMMON.H"
+    },
+    {
+      "id": "unchanged_demo-project.json",
+      "kind": "unchanged",
+      "path": "demo-project.json"
+    },
+    {
+      "id": "unchanged_M9P6362_TC1.prj",
+      "kind": "unchanged",
+      "path": "M9P6362_TC1.prj"
+    },
+    {
+      "id": "unchanged_main.C",
+      "kind": "unchanged",
+      "path": "main.C"
+    },
+    {
+      "id": "unchanged_MASSESCHIP_DEFINE.H",
+      "kind": "unchanged",
+      "path": "MASSESCHIP_DEFINE.H"
+    },
+    {
+      "id": "unchanged_TC1_Work.c",
+      "kind": "unchanged",
+      "path": "TC1_Work.c"
+    },
+    {
+      "id": "project_unchanged",
+      "kind": "project_unchanged"
+    }
+  ],
+  "validation_layer": "structured_project_facts_and_file_preservation"
+}

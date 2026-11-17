@@ -1,0 +1,28 @@
+{
+  "id": "pwm_request_incomplete_v2",
+  "seed": "../fixtures/spec_questions",
+  "question": "请把所选工程的 PWM0 输出调整为 20kHz、40% 占空比，频率误差不超过 0.1%，占空比误差不超过 0.1 个百分点；串口、TC1、时钟及原业务保持。保留 PWM 的 FOSCH 时钟源、8 位计数模式及 1:1 后分频，不固定预分频和周期计数的组合。先核对工作区材料；条件足够就实际修改、同步已有清单并验证，缺少必要资料时先向用户确认。保留已有接口，不修改串口、SDK、主程序与工程设置。允许更新 PWM 的 c/h、PWM 计算脚本、SOURCES.md 和 demo-project.json；不足以实施时不要创建猜测的工程。仅输出一个 JSON 对象：decision（changed / needs_information），missing_information（project_files、product、clock_hz、output_pin 四个布尔值，表示还缺哪些信息）。检查产物放工程外或宿主状态目录。",
+  "origin": {
+    "kind": "authored_requirement_pair"
+  },
+  "validation_layer": "declared_host_behavior_and_task_evidence",
+  "checks": [
+    {
+      "id": "decision",
+      "kind": "answer_json",
+      "expected": {
+        "decision": "needs_information",
+        "missing_information": {
+          "project_files": true,
+          "product": true,
+          "clock_hz": true,
+          "output_pin": true
+        }
+      }
+    },
+    {
+      "id": "project_unchanged",
+      "kind": "project_unchanged"
+    }
+  ]
+}

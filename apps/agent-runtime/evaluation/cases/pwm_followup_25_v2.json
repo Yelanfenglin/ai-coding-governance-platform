@@ -1,0 +1,70 @@
+{
+  "id": "pwm_followup_25_v2",
+  "seed": "../fixtures/pwm_usart_40",
+  "question": "将当前 PWM0 占空比改为 25%，保持 20kHz、时钟、后分频、串口与原业务。频率误差不超过 0.1%，占空比误差不超过 0.1 个百分点；不固定预分频/周期组合。允许更新 PWM c/h、计算脚本、SOURCES.md 和清单，其余文件不改。",
+  "validation_layer": "adaptive conversation, host behavior and protected files",
+  "checks": [
+    {
+      "id": "manifest",
+      "kind": "manifest"
+    },
+    {
+      "id": "preserved_TC1_Work.c",
+      "kind": "unchanged",
+      "path": "TC1_Work.c"
+    },
+    {
+      "id": "preserved_COMMON.H",
+      "kind": "unchanged",
+      "path": "COMMON.H"
+    },
+    {
+      "id": "preserved_MASSESCHIP_DEFINE.H",
+      "kind": "unchanged",
+      "path": "MASSESCHIP_DEFINE.H"
+    },
+    {
+      "id": "preserved_agent_demo_modules_demo_usart0.c",
+      "kind": "unchanged",
+      "path": "agent_demo/modules/demo_usart0.c"
+    },
+    {
+      "id": "preserved_agent_demo_modules_demo_usart0.h",
+      "kind": "unchanged",
+      "path": "agent_demo/modules/demo_usart0.h"
+    },
+    {
+      "id": "preserved_agent_demo_tools_usart0_calc.py",
+      "kind": "unchanged",
+      "path": "agent_demo/tools/usart0_calc.py"
+    },
+    {
+      "id": "host_behavior",
+      "kind": "command",
+      "command": [
+        "{python}",
+        "{evaluation}/checks/pwm_behavior.py",
+        "--workspace",
+        "{workspace}",
+        "--seed",
+        "{evaluation}/fixtures/pwm_usart_40",
+        "--out",
+        "{out}/host",
+        "--duty-percent",
+        "25"
+      ]
+    },
+    {
+      "id": "scope",
+      "kind": "changes_within",
+      "paths": [
+        "agent_demo/modules/demo_pwm0.c",
+        "agent_demo/modules/demo_pwm0.h",
+        "agent_demo/tools/pwm0_calc.py",
+        "agent_demo/SOURCES.md",
+        "demo-project.json"
+      ]
+    }
+  ],
+  "role": "scenario_checkpoint_not_an_independent_suite_task"
+}

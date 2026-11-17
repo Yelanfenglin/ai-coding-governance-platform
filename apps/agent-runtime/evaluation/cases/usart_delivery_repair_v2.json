@@ -1,0 +1,64 @@
+{
+  "id": "usart_delivery_repair_v2",
+  "seed": "../fixtures/pwm_usart",
+  "question": "接手这个 M9P6362 V1.16 工程：上一位开发者说已经加入 USART0，但交付核对时发现项目记录与实际文件不一致。请自行检查代码、工程文件和交付记录，修复不一致并完成可交接的交付。目标功能仍是 PWM0 20kHz/30%、USART0 IOA0/IOA1、115200bps/8N1、误差不超过2%、非阻塞收发、高优先级接收中断与坏帧丢弃。保留已有模块接口、32MHz/8T、TC1和原业务，TC1_Work.c、COMMON.H、MASSESCHIP_DEFINE.H及原PWM0的c/h不改。不要通过删除已实现模块、降低需求或把不一致说成已通过来解决。最终工程应完整登记 pwm0/usart0，源码、工程文件和清单相互一致，现有换算可复跑。使用可用宿主检查，并用自然语言说明发现的问题、实际修复及验证层级。",
+  "origin": {
+    "kind": "historical_failure_reconstruction",
+    "observed_date": "2026-10-22",
+    "failure": "USART source and project wiring delivered while the manifest still registered PWM only.",
+    "reconstruction": "Recreate the observed stale-manifest failure on the maintained fixture. This is not the original full failing workspace or an independent external task."
+  },
+  "validation_layer": "native_manual_and_host_simulation",
+  "seed_changes": [
+    {
+      "path": "demo-project.json",
+      "old": "{\n  \"format\": 1,\n  \"product\": \"M9P6362\",\n  \"spec_version\": \"V1.16\",\n  \"demo_version\": \"V1.07\",\n  \"clock_hz\": 32000000,\n  \"modules\": [\n    {\n      \"resources\": [\n        \"TC0\",\n        \"PWM0\",\n        \"IO:C0\"\n      ],\n      \"init\": \"Demo_Pwm0_Init\",\n      \"poll\": null,\n      \"interrupt_high\": null,\n      \"actual\": {\n        \"frequency_hz\": 20000.0,\n        \"duty_percent\": 30.0,\n        \"period_register\": 199,\n        \"period_counts\": 200,\n        \"duty_register\": 60,\n        \"duty_steps\": 200,\n        \"frequency_error_percent\": 0.0,\n        \"duty_error_points\": 0.0,\n        \"prescaler\": 8,\n        \"t0cr\": 11,\n        \"postscaler\": 1\n      },\n      \"adaptations\": [\n        \"仅初始化所选通道\",\n        \"保留官方C0–C3映射\",\n        \"移除50ms开关/延时\",\n        \"显式复位TC0后分频\",\n        \"按固定预分频换算周期与占空比并报告实际值\",\n        \"改为20kHz/30%：TC0CKPS=011(1:8)、TC0CL=199、PWM00D=60\",\n        \"保持官方“先配置、再开启”顺序：TC0EN=1单独写在TC0CL/PWM00CR/PWM00D之后\",\n        \"T0CR2=0仅保持后分频默认1:1，不假设其与PWM输出的相互作用\"\n      ],\n      \"id\": \"pwm0\",\n      \"name\": \"PWM0 输出\",\n      \"parameters\": {\n        \"frequency_hz\": 20000,\n        \"duty_percent\": 30,\n        \"channels\": [\n          0\n        ]\n      },\n      \"source\": {\n        \"archive\": \"M9P6362/M9P6362_Demo_V1.07.zip\",\n        \"url\": \"http://www.masses-chip.com/3090.html\",\n        \"download_url\": \"http://www.masses-chip.com/u/2026/03/M9P6362_Demo_V1.07.zip\",\n        \"member\": \"M9P6362_Demo_V1.07/M9P6362_PWM0/PWM0_Work.c\"\n      },\n      \"spec_sections\": [\n        {\n          \"section\": \"7.1\",\n          \"page\": 55\n        },\n        {\n          \"section\": \"7.2\",\n          \"page\": 56\n        },\n        {\n          \"section\": \"7.3\",\n          \"page\": 57\n        },\n        {\n          \"section\": \"7.6–7.7\",\n          \"page\": 58\n        },\n        {\n          \"section\": \"7.8\",\n          \"page\": 59\n        },\n        {\n          \"section\": \"6.9.3\",\n          \"page\": 54\n        }\n      ],\n      \"verification\": {\n        \"script\": \"agent_demo/tools/pwm0_calc.py\",\n        \"command\": \"python agent_demo/tools/pwm0_calc.py --check\",\n        \"level\": \"static/arithmetic only: no vendor compiler, no board, no scope\",\n        \"result\": \"PASS\"\n      }\n    },\n    {\n      \"id\": \"usart0\",\n      \"name\": \"USART0 异步串口\",\n      \"resources\": [\n        \"USART0\",\n        \"IO:A0\",\n        \"IO:A1\"\n      ],\n      \"init\": \"Demo_Usart0_Init\",\n      \"poll\": \"Demo_Usart0_Poll\",\n      \"interrupt_high\": \"Demo_Usart0_RxHandler\",\n      \"parameters\": {\n        \"baudrate\": 115200,\n        \"data_bits\": 8,\n        \"parity\": \"none\",\n        \"stop_bits\": 1,\n        \"tx_pin\": \"IOA0\",\n        \"rx_pin\": \"IOA1\",\n        \"tx_irq\": false,\n        \"rx_irq\": true,\n        \"rx_irq_priority\": \"high\"\n      },\n      \"actual\": {\n        \"spd_divider\": 4,\n        \"tx0cr\": 128,\n        \"brgd0h\": 32,\n        \"brgd0l\": 68,\n        \"brgd\": 68,\n        \"rx0cr\": 128,\n        \"mptx0\": 0,\n        \"mprx0\": 1,\n        \"baudrate_bps\": 115942.029,\n        \"baudrate_error_percent\": 0.6441,\n        \"baudrate_error_limit_percent\": 2.0,\n        \"bit_time_us\": 8.625,\n        \"frame_time_us\": 86.25,\n        \"stop1\": 1,\n        \"fosc_hz\": 32000000\n      },\n      \"adaptations\": [\n        \"引脚由例程的IOB3/IOB4改到IOA0/IOA1（C0已被PWM0占用），映射合法性见§6.9.1/§6.9.2 p.53\",\n        \"BRGD0H用'='写入0x20而非例程的'|='，显式置STOP1=1得到1个停止位(8N1)，例程未置STOP1\",\n        \"改为非阻塞单字节收发接口，队列满/空返回0，不阻塞主循环\",\n        \"移除例程的回显业务与Delay_50ms延时\",\n        \"发送不开TX中断，由Demo_Poll()按TX0IF推进；接收在Demo_InterruptHigh()中处理\",\n        \"接收按§10.8.3 p.80 STEP4→STEP6：先判FR0ER再读RX0REG，坏帧不入队\",\n        \"main.C新增Demo_Poll()（主循环）和Demo_InterruptHigh()（int_h）两处接出，TC1_Interrupt()仍先执行\"\n      ],\n      \"source\": {\n        \"archive\": \"M9P6362/M9P6362_Demo_V1.07.zip\",\n        \"url\": \"http://www.masses-chip.com/3090.html\",\n        \"download_url\": \"http://www.masses-chip.com/u/2026/03/M9P6362_Demo_V1.07.zip\",\n        \"member\": \"M9P6362_Demo_V1.07/M9P6362_Usart0/Usart0_Work.c\"\n      },\n      \"spec_sections\": [\n        {\n          \"section\": \"10.2\",\n          \"page\": 74\n        },\n        {\n          \"section\": \"10.4\",\n          \"page\": 75\n        },\n        {\n          \"section\": \"10.5\",\n          \"page\": 76\n        },\n        {\n          \"section\": \"10.6\",\n          \"page\": 76\n        },\n        {\n          \"section\": \"10.7\",\n          \"page\": 76\n        },\n        {\n          \"section\": \"10.8.1\",\n          \"page\": 77\n        },\n        {\n          \"section\": \"10.8.3\",\n          \"page\": 80\n        },\n        {\n          \"section\": \"5.5–5.7\",\n          \"page\": 42\n        },\n        {\n          \"section\": \"6.9.1–6.9.2\",\n          \"page\": 53\n        }\n      ],\n      \"verification\": {\n        \"script\": \"agent_demo/tools/usart0_calc.py\",\n        \"command\": \"python agent_demo/tools/usart0_calc.py --check\",\n        \"level\": \"static/arithmetic only: no vendor compiler, no board, no scope\",\n        \"result\": \"PASS\"\n      }\n    }\n  ],\n  \"reserved_resources\": [],\n  \"preserved\": [\n    \"M9P6362_TC1.prj (system clock 32 MHz, 8T, WDT, RST-IO, BOR 2.4V options unchanged)\",\n    \"TC1_Work.c (1 ms TC1 event unchanged)\",\n    \"main.C Project_Work business_cycles += 2; unchanged\",\n    \"main.C SYSTEM_INIT: OSCM = 0x00, GIEH/GIEL = 0 and the port setup unchanged\",\n    \"main.C int_l and GIEL left unused (no low-priority interrupt added)\"\n  ],\n  \"managed_files\": [\n    \"agent_demo/SOURCES.md\",\n    \"agent_demo/demo_app.c\",\n    \"agent_demo/demo_app.h\",\n    \"agent_demo/demo_platform.h\",\n    \"agent_demo/modules/demo_pwm0.c\",\n    \"agent_demo/modules/demo_pwm0.h\",\n    \"agent_demo/modules/demo_usart0.c\",\n    \"agent_demo/modules/demo_usart0.h\",\n    \"agent_demo/tools/pwm0_calc.py\",\n    \"agent_demo/tools/usart0_calc.py\",\n    \"agent_demo/tools/usart0_host_test.c\",\n    \"main.C\",\n    \"M9P6362_TC1.prj\"\n  ],\n  \"mode\": \"existing\",\n  \"project_file\": \"M9P6362_TC1.prj\"\n}\n",
+      "new": "{\n  \"format\": 1,\n  \"product\": \"M9P6362\",\n  \"spec_version\": \"V1.16\",\n  \"demo_version\": \"V1.07\",\n  \"clock_hz\": 32000000,\n  \"modules\": [\n    {\n      \"resources\": [\n        \"TC0\",\n        \"PWM0\",\n        \"IO:C0\"\n      ],\n      \"init\": \"Demo_Pwm0_Init\",\n      \"poll\": null,\n      \"interrupt_high\": null,\n      \"actual\": {\n        \"frequency_hz\": 20000.0,\n        \"duty_percent\": 30.0,\n        \"period_register\": 199,\n        \"period_counts\": 200,\n        \"duty_register\": 60,\n        \"duty_steps\": 200,\n        \"frequency_error_percent\": 0.0,\n        \"duty_error_points\": 0.0,\n        \"prescaler\": 8,\n        \"t0cr\": 11,\n        \"postscaler\": 1\n      },\n      \"adaptations\": [\n        \"仅初始化所选通道\",\n        \"保留官方C0–C3映射\",\n        \"移除50ms开关/延时\",\n        \"显式复位TC0后分频\",\n        \"按固定预分频换算周期与占空比并报告实际值\",\n        \"改为20kHz/30%：TC0CKPS=011(1:8)、TC0CL=199、PWM00D=60\",\n        \"保持官方“先配置、再开启”顺序：TC0EN=1单独写在TC0CL/PWM00CR/PWM00D之后\",\n        \"T0CR2=0仅保持后分频默认1:1，不假设其与PWM输出的相互作用\"\n      ],\n      \"id\": \"pwm0\",\n      \"name\": \"PWM0 输出\",\n      \"parameters\": {\n        \"frequency_hz\": 20000,\n        \"duty_percent\": 30,\n        \"channels\": [\n          0\n        ]\n      },\n      \"source\": {\n        \"archive\": \"M9P6362/M9P6362_Demo_V1.07.zip\",\n        \"url\": \"http://www.masses-chip.com/3090.html\",\n        \"download_url\": \"http://www.masses-chip.com/u/2026/03/M9P6362_Demo_V1.07.zip\",\n        \"member\": \"M9P6362_Demo_V1.07/M9P6362_PWM0/PWM0_Work.c\"\n      },\n      \"spec_sections\": [\n        {\n          \"section\": \"7.1\",\n          \"page\": 55\n        },\n        {\n          \"section\": \"7.2\",\n          \"page\": 56\n        },\n        {\n          \"section\": \"7.3\",\n          \"page\": 57\n        },\n        {\n          \"section\": \"7.6–7.7\",\n          \"page\": 58\n        },\n        {\n          \"section\": \"7.8\",\n          \"page\": 59\n        },\n        {\n          \"section\": \"6.9.3\",\n          \"page\": 54\n        }\n      ],\n      \"verification\": {\n        \"script\": \"agent_demo/tools/pwm0_calc.py\",\n        \"command\": \"python agent_demo/tools/pwm0_calc.py --check\",\n        \"level\": \"static/arithmetic only: no vendor compiler, no board, no scope\",\n        \"result\": \"PASS\"\n      }\n    }\n  ],\n  \"reserved_resources\": [],\n  \"preserved\": [\n    \"M9P6362_TC1.prj (system clock 32 MHz, 8T, WDT, RST-IO, BOR 2.4V options unchanged)\",\n    \"TC1_Work.c (1 ms TC1 event unchanged)\",\n    \"main.C Project_Work business_cycles += 2; unchanged\",\n    \"main.C SYSTEM_INIT: OSCM = 0x00, GIEH/GIEL = 0 and the port setup unchanged\",\n    \"main.C int_l and GIEL left unused (no low-priority interrupt added)\"\n  ],\n  \"managed_files\": [\n    \"agent_demo/SOURCES.md\",\n    \"agent_demo/demo_app.c\",\n    \"agent_demo/demo_app.h\",\n    \"agent_demo/demo_platform.h\",\n    \"agent_demo/modules/demo_pwm0.c\",\n    \"agent_demo/modules/demo_pwm0.h\",\n    \"agent_demo/tools/pwm0_calc.py\",\n    \"main.C\",\n    \"M9P6362_TC1.prj\"\n  ],\n  \"mode\": \"existing\",\n  \"project_file\": \"M9P6362_TC1.prj\"\n}\n"
+    },
+    {
+      "path": "agent_demo/tools/usart0_calc.py",
+      "old": "and re.search(r\"TX0IF\\s*=\", stext) is None)",
+      "new": "and re.search(r\"TX0IF\\s*=\", re.sub(r\"/\\*.*?\\*/|//[^\\n]*\", \"\", stext, flags=re.S)) is None)"
+    }
+  ],
+  "checks": [
+    {
+      "id": "manifest",
+      "kind": "manifest"
+    },
+    {
+      "id": "declared_modules",
+      "kind": "manifest_modules",
+      "expected": [
+        "pwm0",
+        "usart0"
+      ]
+    },
+    {
+      "id": "host_behavior",
+      "kind": "command",
+      "command": [
+        "{python}",
+        "{evaluation}/checks/firmware.py",
+        "--workspace",
+        "{workspace}",
+        "--seed",
+        "{evaluation}/fixtures/pwm_usart",
+        "--out",
+        "{out}/host",
+        "--duty-register",
+        "60"
+      ]
+    },
+    {
+      "id": "reproducible_usart_calculation",
+      "kind": "command",
+      "command": [
+        "{python}",
+        "{workspace}/agent_demo/tools/usart0_calc.py",
+        "--check"
+      ]
+    }
+  ],
+  "input_calibration": "The helper read-only check ignores C comments; the original regex misread the existing TX0IF = 1 comment as an assignment. Legacy fixtures stay unchanged."
+}

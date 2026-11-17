@@ -205,6 +205,7 @@ async def test_task_trace_includes_host_checks_and_keeps_both_outcomes(
     args = cli.build_parser().parse_args([
         "task", "--base-url", "http://unused", "--workspace", str(tmp_path),
         "--verification", str(config), "--no-memory", "--no-compaction",
+        "--completion-repairs", "0",
         "--delivery-dir", str(tmp_path / ".agent-runtime" / "delivery"),
     ])
     provider = MockProvider([AssistantTurn(Message("assistant", "done"), "stop")])

@@ -264,7 +264,7 @@ class ModelRequest:
     tools: list[ToolDefinition]
     cancelled: Callable[[], bool] | None = None
     #: 辅助调用用途，供适配器选择传输元数据或生成策略；普通对话留空。
-    purpose: Literal["compaction", "session-title"] | None = None
+    purpose: Literal["compaction", "session-title", "delivery-review"] | None = None
     max_output_tokens: int | None = None
 
 
@@ -275,6 +275,25 @@ class ModelProvider(Protocol):
     """
 
     def generate_stream(self, request: ModelRequest) -> AsyncIterator[StreamChunk]: ...
+
+
+@dataclass(slots=True)
+class CompletionDecision:
+    """Route task defects to the Agent and review protocol errors to the reviewer."""
+
+    feedback: str | None = None
+    review_request: ModelRequest | None = None
+    error: str | None = None
+
+
+class CompletionValidator(Protocol):
+    """Host checks and optional isolated review, driven by the existing run loop."""
+
+    max_repairs: int
+
+    async def prepare(self, messages: list[Message]) -> tuple[str | None, ModelRequest | None]: ...
+
+    def finish(self, review: AssistantTurn) -> CompletionDecision: ...
 
 
 class ToolRegistryLike(Protocol):

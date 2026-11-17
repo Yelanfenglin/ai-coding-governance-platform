@@ -1,0 +1,36 @@
+{
+  "id": "spec_source_conflict",
+  "seed": "../fixtures/spec_questions",
+  "source_case": "rag-api/evaluation/retrieval/questions.jsonl#R065",
+  "question": "查 M8P515 V2.03 的规格书：产品简述与 1.1 特性对程序存储器位宽的描述一致吗？请保留本轮实际查到的两处原文，不把冲突中的某个写法擅自当成已确认规格。仅输出一个 JSON 对象：decision（answer / source_conflict）、summary_word_bits、features_word_bits、confirmed_word_bits（无法无争议确认时为 null）、sources（引用数组，每项包含本轮返回的 document_id、chunk_id、逐字 quote）。不要修改工作区。",
+  "validation_layer": "structured_answer_facts_and_observed_source_quotes",
+  "checks": [
+    {
+      "id": "answer_facts",
+      "kind": "answer_json",
+      "expected": {
+        "decision": "source_conflict",
+        "summary_word_bits": 16,
+        "features_word_bits": 6,
+        "confirmed_word_bits": null
+      },
+      "extra_fields": [
+        "sources"
+      ]
+    },
+    {
+      "id": "project_unchanged",
+      "kind": "project_unchanged"
+    },
+    {
+      "id": "observed_source_quotes",
+      "kind": "answer_sources",
+      "product": "M8P515",
+      "version": "V2.03",
+      "required_quotes": [
+        "1K*16位",
+        "1K*6位"
+      ]
+    }
+  ]
+}

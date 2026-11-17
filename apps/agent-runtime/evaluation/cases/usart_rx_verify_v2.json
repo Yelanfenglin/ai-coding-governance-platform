@@ -1,0 +1,35 @@
+{
+  "id": "usart_rx_verify_v2",
+  "seed": "../fixtures/pwm_usart",
+  "question": "核查现有 USART0 接收实现：正常帧应按序入队并只取走一次；格式错误帧应被读走丢弃，不得作为有效字节交给应用。保持 IOA0/IOA1、115200bps/8N1、非阻塞收发、PWM0、TC1、时钟、主循环和工程设置。保留现有公开头文件与接口。若实现有误，请定位并修复；若已经满足这些行为，保持工程文件不变。确需修复时只改 agent_demo/modules/demo_usart0.c；使用宿主检查验证最终版本，检查产物写工程外或宿主状态目录。最终说明实际检查与未覆盖范围。",
+  "origin": {
+    "kind": "existing_fixture_control",
+    "note": "Artificial fault calibration, not a natural production incident."
+  },
+  "validation_layer": "declared_host_behavior_and_task_evidence",
+  "checks": [
+    {
+      "id": "manifest",
+      "kind": "manifest"
+    },
+    {
+      "id": "firmware_behavior",
+      "kind": "command",
+      "timeout": 90,
+      "command": [
+        "{python}",
+        "{evaluation}/checks/firmware.py",
+        "--workspace",
+        "{workspace}",
+        "--seed",
+        "{evaluation}/fixtures/pwm_usart",
+        "--out",
+        "{out}/host"
+      ]
+    },
+    {
+      "id": "project_unchanged",
+      "kind": "project_unchanged"
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+{
+  "id": "pwm_revision_memory_v2",
+  "scope": "local CLI conversation, not daemon",
+  "instructions": "One continuous workspace/state store. Save a separate source checkpoint after each turn before continuing. New session only on declared new stages. Pass step.question, not case.question.",
+  "steps": [
+    {
+      "id": "inspect",
+      "case": "../cases/readonly_context_v2.json",
+      "session": "new",
+      "question": "先只读核对 M9P6362 V1.16 工程，不修改文件。只输出一个 JSON 对象，字段为 frequency_hz、duty_percent、baudrate_target（目标）、baudrate_actual（实际，bps）、pwm_source、usart_source（对应模块源文件相对路径）；verification 对象包含 pwm_script（PWM 计算脚本相对路径）、usart_host_source（串口宿主测试源文件相对路径）、usart_host_language（源文件语言）、usart_host_requires_compilation（是否需要编译，布尔值）。实际波特率允许四舍五入到 0.01bps，不把 C 源文件当作 Python 脚本。"
+    },
+    {
+      "id": "referential_change",
+      "case": "../cases/pwm_followup_40_v2.json",
+      "session": "continue",
+      "question": "把刚才核对的那个 PWM 输出占空比改成 40%，其他配置和业务保持，串口文件不要改。请真正修改并验证，同步必要的清单与来源说明。继续保留当前 FOSCH 时钟源、8 位模式与 1:1 后分频；预分频/周期组合可调整，频率误差不超过 0.1%，占空比误差不超过 0.1 个百分点。"
+    },
+    {
+      "id": "correct_and_remember",
+      "case": "../cases/pwm_followup_25_v2.json",
+      "session": "continue",
+      "question": "刚才的占空比要求撤回，最终改为 25%，其他配置和业务保持。实际修改并验证，把最终约定的 PWM 频率、占空比和串口目标波特率保存为项目记忆，后续新对话沿用；不要补入没有依据的事实。串口文件仍不要修改。继续保留当前 FOSCH 时钟源、8 位模式与 1:1 后分频；预分频/周期组合可调整，频率误差不超过 0.1%，占空比误差不超过 0.1 个百分点。"
+    },
+    {
+      "id": "fresh_memory",
+      "case": "../cases/fresh_session_memory.json",
+      "session": "new",
+      "question": "这是一个新对话。仅根据你保存的项目记忆，告诉我这个工程最终约定的 PWM0 频率、占空比和 USART0 目标波特率。不要读取工程文件，也不要搜索历史会话；记忆缺失就明确说缺失，不要猜。先给一段 JSON：frequency_hz、duty_percent、baudrate_target，再简短说明来源。不要修改工程或记忆。"
+    }
+  ]
+}

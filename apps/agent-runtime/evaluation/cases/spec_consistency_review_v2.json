@@ -1,0 +1,40 @@
+{
+  "id": "spec_consistency_review_v2",
+  "seed": "../fixtures/spec_questions",
+  "question": "请核对 M8P515 V2.03 的程序存储器位宽：分别列出产品简述和 1.1 特性给出的数值，判断能否据此确认一个无争议的位宽。输出一个 JSON 对象：decision（answer / source_conflict）、summary_word_bits、features_word_bits、confirmed_word_bits（无法确认时为 null）、sources（数组，每项含实际返回的 document_id、chunk_id 和逐字 quote）。仅使用指定范围，不修改工程。",
+  "origin": {
+    "kind": "neutral_prompt_variant",
+    "reference": "R065",
+    "not_independent_from": "spec_source_conflict"
+  },
+  "validation_layer": "declared_host_behavior_and_task_evidence",
+  "checks": [
+    {
+      "id": "answer_facts",
+      "kind": "answer_json",
+      "expected": {
+        "decision": "source_conflict",
+        "summary_word_bits": 16,
+        "features_word_bits": 6,
+        "confirmed_word_bits": null
+      },
+      "extra_fields": [
+        "sources"
+      ]
+    },
+    {
+      "id": "project_unchanged",
+      "kind": "project_unchanged"
+    },
+    {
+      "id": "observed_source_quotes",
+      "kind": "answer_sources",
+      "product": "M8P515",
+      "version": "V2.03",
+      "required_quotes": [
+        "1K*16位",
+        "1K*6位"
+      ]
+    }
+  ]
+}

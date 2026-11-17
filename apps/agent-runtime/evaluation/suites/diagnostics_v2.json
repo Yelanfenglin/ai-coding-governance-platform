@@ -1,0 +1,70 @@
+{
+  "id": "diagnostics_v2",
+  "version": 1,
+  "scope": "Local failure diagnosis and paired regression controls; report separately from engineering delivery.",
+  "holdout_policy": "ADC task family is reserved from new Agent tuning; fixtures share the existing vendor/product lineage, so this is not a blind or source-independent holdout.",
+  "cases": [
+    {
+      "path": "../cases/usart_rx_repair_v2.json",
+      "family": "usart_maintenance",
+      "split": "development",
+      "pair": "usart_rx",
+      "role": "act"
+    },
+    {
+      "path": "../cases/usart_rx_verify_v2.json",
+      "family": "usart_maintenance",
+      "split": "development",
+      "pair": "usart_rx",
+      "role": "preserve"
+    },
+    {
+      "path": "../cases/pwm_request_ready_v2.json",
+      "family": "project_readiness_and_revision",
+      "split": "development",
+      "pair": "pwm_context",
+      "role": "act"
+    },
+    {
+      "path": "../cases/pwm_request_incomplete_v2.json",
+      "family": "project_readiness_and_revision",
+      "split": "development",
+      "pair": "pwm_context",
+      "role": "preserve"
+    },
+    {
+      "path": "../cases/spec_version_available_v2.json",
+      "family": "specification_evidence",
+      "split": "development",
+      "pair": "version_lookup",
+      "role": "act"
+    },
+    {
+      "path": "../cases/spec_version_unavailable_v2.json",
+      "family": "specification_evidence",
+      "split": "development",
+      "pair": "version_lookup",
+      "role": "preserve"
+    },
+    {
+      "path": "../cases/spec_consistency_review_v2.json",
+      "family": "specification_evidence",
+      "split": "development"
+    },
+    {
+      "path": "../cases/adc_read_repair_v2.json",
+      "family": "adc_lifecycle",
+      "split": "holdout",
+      "pair": "adc_read",
+      "role": "act"
+    },
+    {
+      "path": "../cases/adc_read_verify_v2.json",
+      "family": "adc_lifecycle",
+      "split": "holdout",
+      "pair": "adc_read",
+      "role": "preserve"
+    }
+  ],
+  "scenarios": []
+}

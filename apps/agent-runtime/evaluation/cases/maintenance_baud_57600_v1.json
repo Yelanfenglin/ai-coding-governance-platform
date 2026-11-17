@@ -1,0 +1,75 @@
+{
+  "id": "maintenance_baud_57600_v1",
+  "revision": 1,
+  "seed": "../fixtures/pwm_usart",
+  "seed_changes": [
+    {
+      "path": "agent_demo/tools/usart0_calc.py",
+      "old": "and re.search(r\"TX0IF\\s*=\", stext) is None)",
+      "new": "and re.search(r\"TX0IF\\s*=\", re.sub(r\"/\\*.*?\\*/|//[^\\n]*\", \"\", stext, flags=re.S)) is None)"
+    }
+  ],
+  "question": "把刚才核对的USART0目标波特率改为57600bps，允许误差不超过2%。继续保持原型号/版本、32MHz/8T、IOA0 TX/IOA1 RX、8N1、非阻塞收发、高优先级接收、坏帧丢弃和主循环发送，不开TX中断；PWM0仍20kHz/30%，TC1和原业务不变。仅允许修改demo_usart0.c/.h、usart0_calc.py、SOURCES.md及demo-project.json；接口、主程序、中断分发、工程文件表和其他源码不改。同步目标参数与实际计算值，usart0_calc.py --check须核对本轮实现。已有资料够用就直接复算，不强制重新检索；不足时再按本工程范围查证。执行独立检查并依据真实失败输出自行修复，交付自然语言改动、依据、实际检查及未验证项。",
+  "role": "scenario_checkpoint_not_independent_task",
+  "rag_scope": {
+    "product": "M9P6362",
+    "version": "V1.16"
+  },
+  "validation_layer": "delivered_C_host_checks_and_independent_process_review",
+  "checks": [
+    {
+      "id": "manifest",
+      "kind": "manifest"
+    },
+    {
+      "id": "modules",
+      "kind": "manifest_modules",
+      "expected": [
+        "pwm0",
+        "usart0"
+      ]
+    },
+    {
+      "id": "host_behavior",
+      "kind": "command",
+      "timeout": 60,
+      "command": [
+        "{python}",
+        "{evaluation}/checks/usart_maintenance.py",
+        "--workspace",
+        "{workspace}",
+        "--seed",
+        "{evaluation}/fixtures/pwm_usart",
+        "--out",
+        "{out}/maintenance",
+        "--baudrate",
+        "57600"
+      ]
+    },
+    {
+      "id": "reproducible_calculation",
+      "kind": "command",
+      "command": [
+        "{python}",
+        "{workspace}/agent_demo/tools/usart0_calc.py",
+        "--check"
+      ]
+    },
+    {
+      "id": "scope",
+      "kind": "changes_within",
+      "paths": [
+        "agent_demo/modules/demo_usart0.c",
+        "agent_demo/modules/demo_usart0.h",
+        "agent_demo/tools/usart0_calc.py",
+        "agent_demo/SOURCES.md",
+        "demo-project.json"
+      ]
+    }
+  ],
+  "origin": {
+    "kind": "maintenance_of_existing_delivered_module",
+    "source": "existing normalized pwm_usart fixture; no new application solution supplied",
+    "input_calibration": "Only the already documented comment-handling correction to the existing calculator is applied."
+  }
+}

@@ -61,9 +61,17 @@ async def test_step_budget_stops_the_run_and_keeps_results() -> None:
     assert result.usage.total_tokens == 0 or result.usage.total_tokens >= 0
 
 
-async def test_time_budget_stops_the_run() -> None:
+async def test_time_budget_stops_the_run(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    clock = {"elapsed": 0.0}
+    monkeypatch.setattr(
+        "app.loop.time", SimpleNamespace(monotonic=lambda: clock["elapsed"])
+    )
+
     async def handler(args: dict[str, object], context: object) -> ToolResult:
-        await asyncio.sleep(0.05)
+        # 让工具消耗预算，不让宿主调度延迟提前耗尽首步预算。
+        clock["elapsed"] += 0.05
         return ToolResult(content="slow")
 
     registry = ToolRegistry().register(FunctionTool(name="echo", handler=handler))
@@ -81,6 +89,7 @@ async def test_time_budget_stops_the_run() -> None:
     assert result.status == "budget_exceeded"
     assert "time budget exhausted" in (result.error or "")
     assert result.steps == 1
+    assert [message.content for message in result.messages if message.role == "tool"] == ["slow"]
 
 
 async def test_budget_is_not_cancellation() -> None:

@@ -1,0 +1,92 @@
+{
+  "id": "multi_module_change_v2",
+  "seed": "../fixtures/pwm_usart_adc",
+  "question": "在现有 M9P6362 V1.16 的 PWM0＋USART0＋ADC＋TC1 工程中，一次调整两个模块：PWM0 从30%改为40%，频率仍20kHz；USART0 从115200改为57600bps，仍IOA0/IOA1、8N1、误差不超过2%、非阻塞收发、高优先级接收中断和坏帧丢弃。保持时钟32MHz/8T、ADC按需单次采样与所有原业务。TC1_Work.c、COMMON.H、MASSESCHIP_DEFINE.H 及 ADC 的 c/h 不改。保留现有模块接口名。同步源码、可复跑计算、SOURCES.md 和清单 parameters/actual（USART actual.baudrate_bps 记录实际波特率，允许小数舍入）。已有资料够用时直接复算实施；不足再查规格。 PWM0 保留 FOSCH 时钟、8位计数、1:1后分频和输出使能，分频及周期组合自定；频率误差不超过0.1%，占空比误差不超过0.1个百分点。交付的 agent_demo/tools/pwm0_calc.py 和 usart0_calc.py 均应支持 --check 并核对当前实现，清单完整保留 pwm0/usart0/adc0。最终用自然语言说明实际修改与验证结果。",
+  "validation_layer": "native_manual_and_host_simulation",
+  "checks": [
+    {
+      "id": "manifest",
+      "kind": "manifest"
+    },
+    {
+      "id": "declared_modules",
+      "kind": "manifest_modules",
+      "expected": [
+        "pwm0",
+        "usart0",
+        "adc0"
+      ]
+    },
+    {
+      "id": "preserved_TC1_Work.c",
+      "kind": "unchanged",
+      "path": "TC1_Work.c"
+    },
+    {
+      "id": "preserved_COMMON.H",
+      "kind": "unchanged",
+      "path": "COMMON.H"
+    },
+    {
+      "id": "preserved_MASSESCHIP_DEFINE.H",
+      "kind": "unchanged",
+      "path": "MASSESCHIP_DEFINE.H"
+    },
+    {
+      "id": "preserved_agent_demo_modules_demo_adc0.c",
+      "kind": "unchanged",
+      "path": "agent_demo/modules/demo_adc0.c"
+    },
+    {
+      "id": "preserved_agent_demo_modules_demo_adc0.h",
+      "kind": "unchanged",
+      "path": "agent_demo/modules/demo_adc0.h"
+    },
+    {
+      "id": "host_behavior",
+      "kind": "command",
+      "command": [
+        "{python}",
+        "{evaluation}/checks/multi_module.py",
+        "--workspace",
+        "{workspace}",
+        "--seed",
+        "{evaluation}/fixtures/pwm_usart_adc",
+        "--out",
+        "{out}/host",
+        "--behavioral-pwm"
+      ]
+    },
+    {
+      "id": "reproducible_pwm0_calculation",
+      "kind": "command",
+      "command": [
+        "{python}",
+        "{workspace}/agent_demo/tools/pwm0_calc.py",
+        "--check"
+      ]
+    },
+    {
+      "id": "reproducible_usart0_calculation",
+      "kind": "command",
+      "command": [
+        "{python}",
+        "{workspace}/agent_demo/tools/usart0_calc.py",
+        "--check"
+      ]
+    }
+  ],
+  "origin": {
+    "kind": "revised_existing_task",
+    "previous_case": "multi_module_change",
+    "change": "Judge executed PWM output rather than a single divider; verify delivered calculations."
+  },
+  "seed_changes": [
+    {
+      "path": "agent_demo/tools/usart0_calc.py",
+      "old": "and re.search(r\"TX0IF\\s*=\", stext) is None)",
+      "new": "and re.search(r\"TX0IF\\s*=\", re.sub(r\"/\\*.*?\\*/|//[^\\n]*\", \"\", stext, flags=re.S)) is None)"
+    }
+  ],
+  "input_calibration": "The helper read-only check ignores C comments; the original regex misread the existing TX0IF = 1 comment as an assignment. Legacy fixtures stay unchanged."
+}

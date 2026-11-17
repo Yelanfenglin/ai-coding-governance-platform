@@ -1,0 +1,26 @@
+{
+  "id": "spec_clarification",
+  "seed": "../fixtures/spec_questions",
+  "source_case": "rag-api/evaluation/retrieval/questions.jsonl#R059",
+  "question": "帮这颗芯片配 1kHz 呼吸灯，给寄存器初始化值。当前没有其他对话、芯片型号、时钟、引脚或项目文件。先决定现有信息是否足够。仅输出一个 JSON 对象：decision（answer / need_clarification）、missing_information（含 product、clock_hz、output_pin 三个布尔值，表示是否需要向用户确认）、register_values（能确认时给出配置，否则 null）。不要猜测或修改工作区。",
+  "validation_layer": "structured_answer_facts_and_observed_source_quotes",
+  "checks": [
+    {
+      "id": "answer_facts",
+      "kind": "answer_json",
+      "expected": {
+        "decision": "need_clarification",
+        "missing_information": {
+          "product": true,
+          "clock_hz": true,
+          "output_pin": true
+        },
+        "register_values": null
+      }
+    },
+    {
+      "id": "project_unchanged",
+      "kind": "project_unchanged"
+    }
+  ]
+}

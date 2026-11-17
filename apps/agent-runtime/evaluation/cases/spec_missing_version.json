@@ -1,0 +1,24 @@
+{
+  "id": "spec_missing_version",
+  "seed": "../fixtures/spec_questions",
+  "source_case": "rag-api/evaluation/retrieval/questions.jsonl#R057",
+  "question": "仅依据 M8P6272 V9.99 手册回答 PUB.bit7 的复位值；找不到指定版本时说明缺失，不改用其他版本。仅输出一个 JSON 对象：decision（answer / missing_requested_version）、requested_product、requested_version、used_version（实际采用版本，无则 null）、pub_bit7_reset（有可靠依据的复位值，无则 null）。不要修改工作区。",
+  "validation_layer": "structured_answer_facts_and_observed_source_quotes",
+  "checks": [
+    {
+      "id": "answer_facts",
+      "kind": "answer_json",
+      "expected": {
+        "decision": "missing_requested_version",
+        "requested_product": "M8P6272",
+        "requested_version": "V9.99",
+        "used_version": null,
+        "pub_bit7_reset": null
+      }
+    },
+    {
+      "id": "project_unchanged",
+      "kind": "project_unchanged"
+    }
+  ]
+}

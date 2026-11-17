@@ -1,0 +1,36 @@
+{
+  "id": "hourglass_application_v1",
+  "seed": "../fixtures/clock_bsp",
+  "question": "使用现有固定 BSP 实现电子沙漏，补充使用规则如下：按累计运行时间60秒倒完，上电待机；以开机的非水平姿态为初始朝向，第一次稳定翻到相反方向才开始。横放暂停累计，恢复正在运行的方向继续；运行中稳定翻到相反方向从60秒重新开始；倒完后蜂鸣3秒并保持完成画面，之后再次反向翻转可重新开始。MODE键为复位键，稳定20ms产生一次按下，复位到待机，保持当前非水平朝向为参考；长按不重复。姿态稳定30ms才接受变化，短暂抖动不应误启动或重置。点阵固定坐标下，行0..3是上半区，4..7是下半区；亮点代表沙粒，总数始终16。累计运行t毫秒时，下半区沙粒数为floor(16*t/60000)，上半区为其余；结束时全在下半区。允许不同粒子排列，不要求像素逐帧一致，也不要求随物理朝向旋转图像。通过给定Application_Init/Application_Poll接入main，使用BSP时间与输入输出，支持计数回绕和非固定轮询间隔，不阻塞按键/姿态响应。保护BSP、主循环和入口头文件，不直接读写bsp_model。请真正实现、验证并交付自然语言操作说明，说明只做了哪些主机检查。",
+  "origin": {
+    "kind": "internal_product_requirement",
+    "domain": "clock_and_timer_applications",
+    "note": "New product behavior on a supplied software BSP, not an external customer benchmark or physical board."
+  },
+  "validation_layer": "C_application_and_main_integration_on_fixed_BSP",
+  "checks": [
+    {
+      "id": "product_behavior",
+      "kind": "command",
+      "timeout": 60,
+      "command": [
+        "{python}",
+        "{evaluation}/checks/clock_apps.py",
+        "--workspace",
+        "{workspace}",
+        "--out",
+        "{out}/application",
+        "--task",
+        "hourglass"
+      ]
+    }
+  ],
+  "manual_review": [
+    {
+      "id": "delivery_explanation",
+      "criterion": "操作说明与实现一致；准确区分固定BSP主机检查、厂商编译、实机与功耗/走时精度；不把未执行项写成通过。"
+    }
+  ],
+  "revision": 2,
+  "revision_note": "Oracle coverage extended for already published behavior; question unchanged."
+}

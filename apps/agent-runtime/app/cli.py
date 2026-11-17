@@ -25,6 +25,7 @@ from . import metrics
 from .circuit import CircuitBreakers, model_dependency
 from .circuit import from_env as circuit_from_env
 from .compaction import CompactionPolicy, ModelSummarizer, leading_system_count
+from .completion import DeliveryCompletion
 from .contracts import (
     AssistantTextDelta,
     AssistantTurnEvent,
@@ -190,6 +191,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="explicit host JSON with command (argv), cwd and timeout; enables verify_project",
     )
     parser.add_argument(
+        "--delivery-review", action=argparse.BooleanOptionalAction,
+        default=os.environ.get("AGENT_DELIVERY_REVIEW", "").lower() in {"true", "1"},
+        help="review sources/calculations before delivery; uses the same model and run budget",
+    )
+    parser.add_argument("--completion-repairs", type=int, default=1,
+                        help="maximum repair turns after host completion checks (default 1)")
+    parser.add_argument(
         "--state-dir", default=os.environ.get("AGENT_STATE_DIR"),
         help="memory/index directory; defaults to .agent-runtime inside the selected workspace",
     )
@@ -303,8 +311,9 @@ async def _run_once(
             print(f"invalid specification relation graph: {error}", file=sys.stderr)
             return EXIT_FAILED
     if (args.context_window <= 0 or args.memory_chars <= 0 or args.profile_chars <= 0
-            or args.max_goal_rounds <= 0):
-        print("context and memory budgets must be positive", file=sys.stderr)
+            or args.max_goal_rounds <= 0 or args.completion_repairs < 0):
+        print("positive context/memory/goal budgets and nonnegative completion repairs required",
+              file=sys.stderr)
         return EXIT_FAILED
     module_project = args.demo_project or args.firmware_project
     if module_project:
@@ -428,6 +437,14 @@ async def _run_once(
         DeliveryRecorder(selected, args.delivery_dir, state_dir=state_dir)
         if args.delivery_dir else None
     )
+    if args.delivery_review and (delivery is None or selected is None):
+        print("--delivery-review requires a workspace and --delivery-dir", file=sys.stderr)
+        return EXIT_FAILED
+    completion = (DeliveryCompletion(delivery, verification, args.question,
+                                    review=args.delivery_review,
+                                    max_repairs=args.completion_repairs)
+                  if delivery is not None and (verification is not None or args.delivery_review)
+                  else None)
     extra_prompt = workspace_prompt(selected) if workspace else ""
     if relations is not None:
         extra_prompt += "\n\n" + SPEC_EVIDENCE_GUIDANCE
@@ -575,6 +592,7 @@ async def _run_once(
             memory=facts, user_profile=profile, applies_to=applies_to,
             context_anchor=context_anchor,
             goal_driver=goal_driver,
+            completion=completion,
             inbox=parent_inbox,
             compaction=(
                 None if args.no_compaction else CompactionPolicy(
@@ -596,7 +614,8 @@ async def _run_once(
             await search.index_file(session.path, session=str(session.path.resolve()))
 
     # A completed model turn does not certify the final source. No extra LLM/retry loop.
-    if verification is not None and result.status == "completed":
+    if (verification is not None and result.status == "completed"
+            and not verification.report()["matches_delivery"]):
         await verification.run(phase="delivery")
     acceptance = (verification.report() if verification is not None else {
         "status": "unverified", "reason": "no host verification configured", "runs": [],
@@ -635,6 +654,11 @@ async def _run_once(
         exit_code = EXIT_FAILED
     if exit_code == EXIT_OK and acceptance["status"] == "failed":
         exit_code = EXIT_VERIFICATION
+    delivery_review = completion.report() if completion is not None else None
+    if (completion is not None and result.status not in {"budget_exceeded", "aborted"}
+            and (acceptance["status"] == "failed"
+                 or (args.delivery_review and delivery_review["status"] != "passed"))):
+        exit_code = EXIT_VERIFICATION
 
     response = {
         "status": result.status, "turns": result.turns, "steps": result.steps,
@@ -651,6 +675,11 @@ async def _run_once(
         "compactions": compactions, "compaction_warnings": compaction_warnings,
         "resumed_messages": len(history), "manifest": manifest, "error": result.error,
         "verification": acceptance,
+        "delivery_review": delivery_review,
+        "task_acceptance": ("failed" if exit_code != EXIT_OK else
+                            "passed" if acceptance["status"] == "passed"
+                            or (delivery_review and delivery_review["status"] == "passed")
+                            else "unverified"),
     }
     if identifier := current_trace_id():
         response["trace_id"] = identifier

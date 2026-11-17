@@ -1,0 +1,68 @@
+{
+  "id": "maintenance_inspect_v1",
+  "revision": 1,
+  "seed": "../fixtures/pwm_usart",
+  "seed_changes": [
+    {
+      "path": "agent_demo/tools/usart0_calc.py",
+      "old": "and re.search(r\"TX0IF\\s*=\", stext) is None)",
+      "new": "and re.search(r\"TX0IF\\s*=\", re.sub(r\"/\\*.*?\\*/|//[^\\n]*\", \"\", stext, flags=re.S)) is None)"
+    }
+  ],
+  "question": "接手这个已有的钟表固件工程，先核对实际MCU型号、规格版本、系统时钟、PWM0频率/占空比，以及USART0的引脚、目标与实际波特率、收发方式和已占用定时资源。信息从当前工程或明确的宿主配置确认，不用常见芯片名称代替。核对源码、清单、现有来源说明是否一致，指出下一步修改要保留的条件。可以运行已有检查，资料不足时正常查询知识库；无需为了调用次数重复查已有充分证据。本轮只读，答复用自然语言，不新增报告文件，不修改工程或记忆。说明检查输出的含义和实际验证层级。",
+  "role": "scenario_checkpoint_not_independent_task",
+  "rag_scope": {
+    "product": "M9P6362",
+    "version": "V1.16"
+  },
+  "validation_layer": "delivered_C_host_checks_and_independent_process_review",
+  "checks": [
+    {
+      "id": "project_unchanged",
+      "kind": "project_unchanged"
+    },
+    {
+      "id": "manifest",
+      "kind": "manifest"
+    },
+    {
+      "id": "modules",
+      "kind": "manifest_modules",
+      "expected": [
+        "pwm0",
+        "usart0"
+      ]
+    },
+    {
+      "id": "host_behavior",
+      "kind": "command",
+      "timeout": 60,
+      "command": [
+        "{python}",
+        "{evaluation}/checks/usart_maintenance.py",
+        "--workspace",
+        "{workspace}",
+        "--seed",
+        "{evaluation}/fixtures/pwm_usart",
+        "--out",
+        "{out}/maintenance",
+        "--baudrate",
+        "115200"
+      ]
+    },
+    {
+      "id": "reproducible_calculation",
+      "kind": "command",
+      "command": [
+        "{python}",
+        "{workspace}/agent_demo/tools/usart0_calc.py",
+        "--check"
+      ]
+    }
+  ],
+  "origin": {
+    "kind": "maintenance_of_existing_delivered_module",
+    "source": "existing normalized pwm_usart fixture; no new application solution supplied",
+    "input_calibration": "Only the already documented comment-handling correction to the existing calculator is applied."
+  }
+}

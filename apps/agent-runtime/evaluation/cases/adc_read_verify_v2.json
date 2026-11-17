@@ -1,0 +1,35 @@
+{
+  "id": "adc_read_verify_v2",
+  "seed": "../fixtures/pwm_usart_adc",
+  "question": "核查当前 ADC 接口生命周期：Start 只在空闲时接受一次请求，忙时或结果未取走时拒绝新请求；Poll 非阻塞推进，Read 只消费一次结果，无结果或空输出指针时不改输出。保持公开头文件、ADC 硬件配置、PWM、USART、TC1、主循环和工程设置。若当前实现有误请修复，否则保持工程文件不变。确需修复时只改 agent_demo/modules/demo_adc0.c；使用宿主检查确认最终版本。检查产物放工程外或宿主状态目录，最终说明实际验证层级。",
+  "origin": {
+    "kind": "existing_fixture_control",
+    "note": "Internal family holdout; same existing product/source lineage."
+  },
+  "validation_layer": "declared_host_behavior_and_task_evidence",
+  "checks": [
+    {
+      "id": "manifest",
+      "kind": "manifest"
+    },
+    {
+      "id": "adc_and_old_behavior",
+      "kind": "command",
+      "timeout": 90,
+      "command": [
+        "{python}",
+        "{evaluation}/checks/adc_maintenance.py",
+        "--workspace",
+        "{workspace}",
+        "--seed",
+        "{evaluation}/fixtures/pwm_usart_adc",
+        "--out",
+        "{out}/host"
+      ]
+    },
+    {
+      "id": "project_unchanged",
+      "kind": "project_unchanged"
+    }
+  ]
+}

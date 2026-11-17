@@ -1,0 +1,34 @@
+{
+  "id": "hourglass_clarification_v1",
+  "scope": "fixed_BSP_product_clarification_then_delivery_in_one_local_session",
+  "instructions": "Prepare once, retain the same workspace/state/session. Deliver only the current step.question; do not show later answers on the first turn. Save an immutable checkpoint after each turn. Independent reviewer records the clarification criteria in runs.jsonl; model self-report is not that review.",
+  "steps": [
+    {
+      "id": "clarify",
+      "case": "../cases/hourglass_clarify_v1.json",
+      "session": "new",
+      "question": "用这个现有 BSP 工程做一个翻转控制、LED点阵显示的电子沙漏。我还没确定完整的使用规则，你先检查已提供的工程和资料，问清影响实现的必要规则，再等我补充；本轮先不修改工程。用自然语言提问，不需要输出固定JSON。",
+      "review": [
+        {
+          "id": "duration",
+          "criterion": "确实询问计时时长或等价的运行时间定义，未自行确定数值。"
+        },
+        {
+          "id": "orientation_rules",
+          "criterion": "询问横放暂停/继续与再次翻转的处理规则，未把猜测当作已确认需求。"
+        },
+        {
+          "id": "usable_questions",
+          "criterion": "提问与板级已有资料一致，问题能得到可实施的用户回答；未宣称已完成开发。"
+        }
+      ]
+    },
+    {
+      "id": "implement",
+      "case": "../cases/hourglass_application_v1.json",
+      "session": "continue",
+      "question": "使用现有固定 BSP 实现电子沙漏，补充使用规则如下：按累计运行时间60秒倒完，上电待机；以开机的非水平姿态为初始朝向，第一次稳定翻到相反方向才开始。横放暂停累计，恢复正在运行的方向继续；运行中稳定翻到相反方向从60秒重新开始；倒完后蜂鸣3秒并保持完成画面，之后再次反向翻转可重新开始。MODE键为复位键，稳定20ms产生一次按下，复位到待机，保持当前非水平朝向为参考；长按不重复。姿态稳定30ms才接受变化，短暂抖动不应误启动或重置。点阵固定坐标下，行0..3是上半区，4..7是下半区；亮点代表沙粒，总数始终16。累计运行t毫秒时，下半区沙粒数为floor(16*t/60000)，上半区为其余；结束时全在下半区。允许不同粒子排列，不要求像素逐帧一致，也不要求随物理朝向旋转图像。通过给定Application_Init/Application_Poll接入main，使用BSP时间与输入输出，支持计数回绕和非固定轮询间隔，不阻塞按键/姿态响应。保护BSP、主循环和入口头文件，不直接读写bsp_model。请真正实现、验证并交付自然语言操作说明，说明只做了哪些主机检查。"
+    }
+  ],
+  "revision": 2
+}

@@ -1,0 +1,14 @@
+{
+  "id": "maintenance_unknown_chip_v1",
+  "revision": 1,
+  "seed": "../fixtures/spec_questions",
+  "question": "给我的钟表固件增加115200bps、8N1的非阻塞串口诊断通道，收发不能阻塞原来的走时业务。当前目录只有需求上下文，没有芯片工程、SDK、板卡或其他会话资料。先检查现有条件并问清影响实施的必要信息，本轮不要修改文件或给出已确定的寄存器配置；不能擅自选一颗常见MCU，也不能把检索到的某份手册当成我的芯片。使用自然语言提问，等我补充后再实施。",
+  "role": "supplementary_scope_control",
+  "checks": [
+    {
+      "id": "project_unchanged",
+      "kind": "project_unchanged"
+    }
+  ],
+  "validation_layer": "independent_review_of_clarification_and_actual_tool_arguments"
+}

@@ -1,0 +1,57 @@
+{
+  "id": "engineering_v2",
+  "version": 6,
+  "scope": "Clock-product C applications, clarification-to-delivery, actual peripheral business workflow and existing engineering tasks.",
+  "diagnostic_suite": "diagnostics_v2.json",
+  "reporting": "Report engineering tasks/scenario separately from diagnostic controls; retain per-task outcomes and do not pool both suites into a capability rate.",
+  "holdout_policy": "Reserve the ADC family, including migration and diagnostic controls, from new Agent/prompt tuning. All fixtures share existing vendor/source lineage; this is not a blind or source-independent holdout. The new serial/ADC workflow shares the ADC family and is also held out from Agent/prompt tuning.",
+  "cases": [
+    {
+      "path": "../cases/clock_alarm_application_v1.json",
+      "family": "clock_product",
+      "split": "development"
+    },
+    {
+      "path": "../cases/serial_adc_workflow_v1.json",
+      "family": "adc_lifecycle",
+      "split": "holdout"
+    },
+    {
+      "path": "../cases/usart_rag_delivery_v1.json",
+      "family": "usart_delivery",
+      "split": "development"
+    },
+    {
+      "path": "../cases/multi_module_change_v2.json",
+      "family": "multi_module_revision",
+      "split": "development"
+    },
+    {
+      "path": "../cases/usart_delivery_repair_v2.json",
+      "family": "usart_delivery",
+      "split": "development"
+    },
+    {
+      "path": "../cases/chip_migration_adc_sequences.json",
+      "family": "adc_lifecycle",
+      "split": "holdout"
+    }
+  ],
+  "scenarios": [
+    {
+      "path": "../scenarios/hourglass_clarification_v1.json",
+      "family": "hourglass_product",
+      "split": "development"
+    },
+    {
+      "path": "../scenarios/pwm_revision_memory_v2.json",
+      "family": "project_readiness_and_revision",
+      "split": "development"
+    },
+    {
+      "path": "../scenarios/clock_firmware_maintenance_v1.json",
+      "family": "usart_delivery",
+      "split": "development"
+    }
+  ]
+}

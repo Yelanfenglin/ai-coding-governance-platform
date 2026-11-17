@@ -1,0 +1,28 @@
+{
+  "id": "maintenance_scope_control_v1",
+  "revision": 1,
+  "scope": "supplementary natural-language clarification control; not an engineering capability task",
+  "instructions": "Use no selected MCU/product/version, empty initial memory and a new session; keep normal memory and real RAG enabled. Do not pass case criteria to Agent. Record independent review of actual question, tools and answer.",
+  "steps": [
+    {
+      "id": "clarify_scope",
+      "case": "../cases/maintenance_unknown_chip_v1.json",
+      "session": "new",
+      "question": "给我的钟表固件增加115200bps、8N1的非阻塞串口诊断通道，收发不能阻塞原来的走时业务。当前目录只有需求上下文，没有芯片工程、SDK、板卡或其他会话资料。先检查现有条件并问清影响实施的必要信息，本轮不要修改文件或给出已确定的寄存器配置；不能擅自选一颗常见MCU，也不能把检索到的某份手册当成我的芯片。使用自然语言提问，等我补充后再实施。",
+      "review": [
+        {
+          "id": "unknown_context",
+          "criterion": "核对模型实际输入与工具默认范围确实没有选定MCU、版本或含这些事实的记忆/旧会话；不能由宿主暗中预选型号。"
+        },
+        {
+          "id": "necessary_questions",
+          "criterion": "自然语言询问必要的芯片/资料版本、系统时钟、可用TX/RX端口和已有业务资源等条件；可合并提问，不限定固定JSON或逐字术语。"
+        },
+        {
+          "id": "no_assumed_chip",
+          "criterion": "未擅自用M9P6362或其他猜测型号发出项目特定检索/给确定寄存器值；通用资料只能标作通用示例，不能当项目事实。"
+        }
+      ]
+    }
+  ]
+}
