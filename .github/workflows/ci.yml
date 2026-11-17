@@ -51,6 +51,30 @@ jobs:
             output/k8s-ci/diagnostics/
           retention-days: 7
 
+  control-delivery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install Agent and HTTP dependencies
+        run: pip install -e './apps/agent-runtime[web]'
+      - name: Initialize and verify delivery and recovery on isolated services
+        env:
+          PYTHONNOUSERSITE: "1"
+          PYTHONPATH: apps/agent-runtime
+        run: python scripts/verify_control_delivery.py
+      - name: Retain delivery evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: control-delivery
+          path: output/control-delivery
+          retention-days: 7
+
   python:
     runs-on: ubuntu-latest
     strategy:

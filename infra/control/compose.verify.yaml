@@ -1,0 +1,74 @@
+# Isolated control-plane verification stack. It does not share demo data or networks.
+name: governance-control-verify
+
+x-control-environment: &control-environment
+  CONTROL_DATABASE_URL: postgresql+psycopg://rag:control-verify@postgres:5432/control_verify
+  CONTROL_APP_DATABASE_URL: postgresql+psycopg://control_api_app:control-local-dev@postgres:5432/control_verify
+  CONTROL_ALLOW_INSECURE_DEFAULTS: "true"
+  CONTROL_PROMPT_KEY: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+  CONTROL_SCHEMA_SQL: /srv/infra/control/schema-a0a.sql
+  CONTROL_ARTIFACT_DIR: /data/artifacts
+  CONTROL_EXPECTED_INCARNATION: ${CONTROL_VERIFY_EXPECTED_INCARNATION:-}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: rag
+      POSTGRES_PASSWORD: control-verify
+      POSTGRES_DB: control_verify
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "rag", "-d", "control_verify"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  control-api:
+    image: governance-control-verify:local
+    build: ../../apps/control-api
+    environment:
+      <<: *control-environment
+      CONTROL_HOST: 0.0.0.0
+    volumes:
+      - .:/srv/infra/control:ro
+      - artifacts:/data/artifacts
+    ports:
+      - "127.0.0.1:28090:8090"
+    command: ["sh", "-c", "alembic upgrade head && exec python -m app.run"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8090/health/ready',timeout=3))['ready']"]
+      interval: 2s
+      timeout: 4s
+      retries: 30
+      start_period: 10s
+
+  reconcile-worker:
+    image: governance-control-verify:local
+    environment: *control-environment
+    command: ["python", "-m", "app.reconcile", "--interval", "5"]
+    healthcheck:
+      disable: true
+    depends_on:
+      control-api:
+        condition: service_healthy
+
+  artifact-retention:
+    image: governance-control-verify:local
+    environment: *control-environment
+    volumes:
+      - artifacts:/data/artifacts
+    command: ["python", "-m", "app.artifact_retention", "--interval", "60", "--purge-orphans", "--orphan-age-seconds", "60"]
+    healthcheck:
+      disable: true
+    depends_on:
+      control-api:
+        condition: service_healthy
+
+volumes:
+  pg-data:
+  artifacts:

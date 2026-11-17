@@ -1,6 +1,6 @@
 """真实 PostgreSQL + WSS 的任务恢复行为测试（提交版，覆盖三条恢复路径）。
 
-1. 离线取消：取消命令入库后，设备重连必须收到 `cancel.request`。
+1. 执行中断线后离线取消：真实 DeviceClient 重连，确认终态并再次使用同一工作区。
 2. 过期未领取的 offer：reconcile 必须回收 OFFERED assignment，释放工作区。
 3. 执行后、终态交付前断线：终态必须先落盘，重连补发后服务端不留在 CLAIMED。
 
@@ -152,6 +152,14 @@ async def main_async() -> int:
             "POST", f"/api/v1/teams/{team}/tickets/{ticket_id}/dispatch",
             {"device_id": device, "workspace_binding_id": binding})
 
+    async def wait_status(ticket_id: str, expected: str) -> None:
+        for _ in range(80):
+            code, detail = await api("GET", f"/api/v1/teams/{team}/tickets/{ticket_id}")
+            if code == 200 and detail["status"] == expected:
+                return
+            await asyncio.sleep(0.1)
+        raise AssertionError(f"ticket did not reach {expected}: {detail}")
+
     try:
         _sql(args, (
             f"insert into control.organizations(id,slug,name) values('{org}','{uuid.uuid4().hex}','Recovery');"
@@ -172,31 +180,80 @@ async def main_async() -> int:
         # 派工需要闸门打开；结束恢复为静止态（false）。
         _sql(args, "update control.cluster_meta set dispatch_enabled=true where id;")
 
-        # 1) 离线取消必须在重连后补发
-        device, binding, key = await new_device()
+        # 1) 真正停止执行、确认取消并释放工作区，不能只证明消息送达。
+        folder = Path(tempfile.mkdtemp(prefix="recovery-cancel-"))
+        workspace = folder / "workspace"
+        workspace.mkdir()
+        device, binding, key = await new_device(workspace)
+        journal = Journal(folder / "journal")
+        started, stopped = asyncio.Event(), asyncio.Event()
+        runs = 0
+        connections = {}
+
+        async def cancellable_runner(_args, *, event_sink=None, **_kwargs):
+            nonlocal runs
+            runs += 1
+            event_sink({"step": "started", "run": runs})
+            if runs == 1:
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    stopped.set()
+            return 0
+
+        @contextlib.asynccontextmanager
+        async def connect(url):
+            async with websockets.connect(url) as socket:
+                connections["ws"] = socket
+                yield socket
+
+        config = DaemonConfig(
+            ws_url=args.ws_url, device_id=device,
+            private_key=key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+                                         serialization.NoEncryption()),
+            journal_dir=journal.root, workspace=workspace)
+        client = DeviceClient(config, journal, runner=cancellable_runner,
+                              args_factory=lambda _o: argparse.Namespace(), connect=connect)
+        session = asyncio.create_task(client.run_session())
         ticket = await make_ticket("offline cancel")
-        async with websockets.connect(args.ws_url) as ws:
-            await handshake(ws, device, key)
+        try:
             code, offer = await dispatch(ticket, device, binding)
             assert code == 201, (code, offer)
-            incoming = json.loads(await asyncio.wait_for(ws.recv(), 5))
-            assert incoming["type"] == "offer"
-            await frame(ws, {"type": "claim", "assignment_id": offer["assignment_id"],
-                             "lease_epoch": 1})
+            await asyncio.wait_for(started.wait(), 10)
+            await connections["ws"].close(code=1012, reason="recovery: transport interruption")
+            await asyncio.wait_for(session, 10)
+        finally:
+            session.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await session
+        check("disconnect stops local execution and persists terminal intent",
+              stopped.is_set() and journal.load(offer["assignment_id"])["state"] == "failed"
+              and len(journal.pending_controls()) == 1)
         code, cancelled = await api("POST", f"/api/v1/teams/{team}/tickets/{ticket}/cancel", {})
         assert code == 200, (code, cancelled)
-        received = False
-        async with websockets.connect(args.ws_url) as ws:
-            await handshake(ws, device, key)
-            try:
-                while True:
-                    message = json.loads(await asyncio.wait_for(ws.recv(), 1.5))
-                    if message.get("type") == "cancel.request":
-                        received = True
-                        break
-            except TimeoutError:
-                pass
-        check("offline cancel replayed after reconnect", received, f"ticket={ticket}")
+        # A five-minute offline period must not make a still-required stop confirmation disappear.
+        _sql(args, "update control.dispatch_commands set expires_at=now()-interval '10 minutes' "
+                   f"where assignment_id='{offer['assignment_id']}' and kind='cancel';")
+        session = asyncio.create_task(client.run_session())
+        try:
+            await wait_status(ticket, "CANCELLED")
+            for _ in range(40):
+                if journal.load(offer["assignment_id"])["state"] == "cancelled":
+                    break
+                await asyncio.sleep(0.05)
+            check("expired offline cancel acknowledged and terminal state closed",
+                  journal.load(offer["assignment_id"])["state"] == "cancelled"
+                  and journal.pending_controls() == [])
+            next_ticket = await make_ticket("reuse workspace after cancellation")
+            code, next_offer = await dispatch(next_ticket, device, binding)
+            assert code == 201, (code, next_offer)
+            await wait_status(next_ticket, "COMPLETED")
+            check("cancelled workspace accepts and completes a new task", runs == 2)
+        finally:
+            session.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await session
 
         # 2) 过期未领取的 offer 必须被 reconcile 回收
         device, binding, key = await new_device()

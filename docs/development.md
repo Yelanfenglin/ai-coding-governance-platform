@@ -34,9 +34,24 @@ npm run dev -w @platform/web-next
 
 Vue 入口为 `http://127.0.0.1:5174/control/login`；Vite 将 `/api/control` 转发到 `127.0.0.1:8090`，保留 Cookie 与 SSE。同源访问的原本地 Agent 工作台位于 `/`，其启动方式见下节。
 
-首次迁移后，读取 `control.cluster_meta.incarnation_id`，将它配置为库外的 `CONTROL_EXPECTED_INCARNATION`，重新创建 Control API 容器，再按部署流程开启 `dispatch_enabled`。PITR 恢复后需人工确认新实例身份，不能把恢复出的值自动当成库外期望值。就绪检查可通过并不代表派工门禁已开启。
+首次迁移后，由部署者创建组织、团队和首个管理员；密码通过交互输入，不放在命令参数中：
 
-当前没有自助注册与初始化管理员向导；首次组织、团队和用户需由部署者初始化。验证脚本会创建并清理自己的 fixture，不提供长期演示账号。设备通过管理员生成的一次性配对码登记，再创建工作区绑定。
+```powershell
+docker compose exec control-api python -m app.bootstrap --email admin@example.local
+```
+
+命令返回组织、团队、用户 ID 和 `incarnation_id`。使用相同标识和密码重跑会复用记录；密码不符或既有成员不是有效管理员时失败并回滚。只有显式添加 `--platform-admin` 才授予平台管理权限。
+
+确认这是首次创建的数据库后，将返回的实例 ID 保存在库外 `.env` 的 `CONTROL_EXPECTED_INCARNATION`，再开启派工：
+
+```powershell
+docker compose up -d --force-recreate control-api
+docker compose exec -T postgres psql -U rag -d control -v ON_ERROR_STOP=1 -c "update control.cluster_meta set dispatch_enabled=true where id;"
+```
+
+PITR 恢复后需人工确认新实例身份，不能自动覆盖库外期望值。就绪检查可通过并不代表派工门禁已开启。启动 Control API 会执行 `alembic upgrade head`；Kafka relay/消费者属于可选实验，不是控制面启动依赖。
+
+项目、会话和工单使用现有 HTTP API 创建。管理员通过 `POST /api/v1/teams/{team}/devices/pairing-codes` 获取一次性码，设备以 Ed25519 公钥调用 `/api/v1/devices/pair`。随后调用 `POST /api/v1/teams/{team}/devices/{device}/workspace-bindings`，提交 `project_id`、`workspace_ref` 和宿主计算的 `workspace_identity_hash`。哈希使用 `app.daemon.workspace_guard.identity_hash(Path(workspace).resolve(), device_id)`；绑定接口检查设备和项目同属当前团队，相同身份重复提交会复用，冲突返回 409。设备私钥保留在宿主。
 
 ### 启动设备执行端
 
@@ -49,10 +64,27 @@ Vue 入口为 `http://127.0.0.1:5174/control/login`；Vite 将 `/api/control` �
 | `CONTROL_DEVICE_KEY_PATH` / `AGENT_DAEMON_KEY_PATH` | 本机私钥文件；也可通过 `AGENT_DAEMON_PRIVATE_KEY` 注入 |
 | `AGENT_DAEMON_WORKSPACE` | 已绑定的宿主工程目录 |
 | `AGENT_DAEMON_JOURNAL_DIR` | 工程外的本地状态目录 |
+| `AGENT_DAEMON_VERIFICATION` | 可选的宿主检查 JSON 路径，格式见下方 `--verification` 示例 |
 | `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL` | 模型端点、凭据与模型；默认模型 `deepseek-flash` |
 | `RAG_API_URL` / `RAG_API_KEY` | 规格服务地址与对应团队的 key |
 
 daemon 直接读取进程环境，不会自动载入 `.env` 文件。私钥、模型凭据和 journal 目录均不提交仓库。
+
+daemon 为每个任务在 journal 的 `deliveries/{assignment_id}` 下记录交付；有宿主检查时，在最终版本复验、记录交付后回传 `TaskFinished`。未配置检查时结果标为 `unverified`，不能当成编译或硬件验收。RAG 团队 key 与文档 ACL 由 RAG 部署侧配置，见 [RAG 环境示例](../apps/rag-api/.env.example)；下面的温度解码任务只验证本地代码与控制面链路，不验证规格检索或硬件。
+
+### 隔离环境复现完整交付
+
+以下入口管理独立 Compose project `governance-control-verify`，使用 `127.0.0.1:28090` 和独立卷，包含 PostgreSQL、API、reconcile 与 retention Worker：
+
+```powershell
+$env:PYTHONNOUSERSITE='1'
+$env:PYTHONPATH='apps/agent-runtime'
+& apps/agent-runtime/.venv/Scripts/python.exe scripts/verify_control_delivery.py
+# 显式调用默认模型 deepseek-flash；读取 agent-runtime/.env 的凭据。
+& apps/agent-runtime/.venv/Scripts/python.exe scripts/verify_control_delivery.py --real-model
+```
+
+默认使用受控 runner，覆盖初始化及幂等重跑、登录、项目、设备配对和绑定、审批阻断与放行、宿主检查、SSE 回放、Diff 下载校验和服务端终态。随后检查执行中断线、离线取消确认、同一工作区再次派工、过期 offer 回收和终态补发。`--real-model` 将成功任务替换为真实 `cli.run_once`，恢复实验仍使用受控 runner。证据保存到忽略的 `output/control-delivery/`；默认结束时移除该验证栈及其卷，`--keep-stack` 可保留现场，派工门禁仍会关闭。该脚本中读取并信任新实例 ID 的做法仅用于一次性验证栈。
 
 ### 统一检查
 
@@ -63,7 +95,7 @@ $env:PYTHONNOUSERSITE='1'
 npm run build
 ```
 
-真实服务验证脚本通过 Docker 操作测试数据、调用后台对账，并可能开关派工门禁，使用独立验证栈。`verify_recovery.py` 覆盖取消命令重连送达、过期 offer 回收、执行后断线的终态补发。GCC 可执行文件存在仍可能缺少运行依赖，宿主编译失败时应先验证最小 C 程序。
+真实服务验证脚本通过 Docker 操作测试数据、调用后台对账，并可能开关派工门禁。旧脚本的默认容器名指向演示栈，应显式传入独立容器参数；上面的 `verify_control_delivery.py` 已固定隔离目标并自动调用恢复验证。GCC 可执行文件存在仍可能缺少运行依赖，宿主编译失败时应先验证最小 C 程序。
 
 ## 本地工作台启动顺序
 

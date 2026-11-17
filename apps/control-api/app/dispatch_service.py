@@ -798,7 +798,7 @@ async def pending_cancels(
                 "from control.dispatch_commands c "
                 "join control.assignments a on a.id = c.assignment_id "
                 "where c.device_id = :d and c.team_id = :t and c.kind = 'cancel' "
-                "  and c.state in ('pending', 'sent') and c.expires_at > now() "
+                "  and c.state in ('pending', 'sent') "
                 "  and a.state in ('INTERRUPTED', 'RECONCILING', 'CLAIMED', 'RUNNING') "
                 "order by c.created_at"
             ),
