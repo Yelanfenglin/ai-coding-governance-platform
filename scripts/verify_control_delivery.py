@@ -125,7 +125,8 @@ async def delivery(args: argparse.Namespace, receipt: Path, identity: dict, pass
             "but the temperature is signed two's complement with 1/16 degree resolution. "
             "0x0191 -> 25.0625, 0xFFF8 -> -0.5, 0x8000 -> -2048. "
             "Reject integers outside 0..65535 with ValueError. Only edit temperature.py. "
-            "Read the file, apply the fix, and call the host's verify_project tool."
+            "Call the host's verify_project tool before editing to reproduce the failure. "
+            "Read the file, apply the fix, and call verify_project again."
         )
         ticket = (await api("POST", prefix + f"/projects/{project}/tickets", {
             "conversation_id": conversation, "idempotency_key": uuid.uuid4().hex,
@@ -157,8 +158,9 @@ async def delivery(args: argparse.Namespace, receipt: Path, identity: dict, pass
         )
 
         async def controlled(options, *, event_sink, result_sink, **_kwargs):
-            (workspace / "temperature.py").write_text(FIXED, encoding="utf-8")
             check = ProjectVerification(options.verification, workspace)
+            await check.run(phase="development")
+            (workspace / "temperature.py").write_text(FIXED, encoding="utf-8")
             await check.run(phase="delivery")
             event_sink({"type": "ControlledExecution", "purpose": "protocol regression"})
             result_sink({"status": "completed", "verification": check.report()}, 0)
@@ -189,9 +191,14 @@ async def delivery(args: argparse.Namespace, receipt: Path, identity: dict, pass
             error = finished[0].get("response", {}).get("error") if finished else "no TaskFinished"
             assert detail["status"] == "COMPLETED", f"{detail['status']}: {error}"
             assert len(finished) == 1 and finished[0]["exit_code"] == 0
-            assert finished[0]["response"]["verification"]["status"] == "passed"
+            response = finished[0]["response"]
+            verification_result = response["verification"]
+            assert verification_result["status"] == "passed"
+            assert verification_result["matches_delivery"]
+            assert any(row["phase"] == "development" and not row["passed"]
+                       and row["input_revision"] == baseline["input_revision"]
+                       for row in verification_result["runs"]), "pre-edit failure was not recorded"
             if args.real_model:
-                response = finished[0]["response"]
                 assert "verify_project" in response["tool_calls"]
                 assert Path(response["delivery"]).is_file()
                 assert response["usage"]["total_tokens"] > 0
@@ -228,7 +235,7 @@ async def delivery(args: argparse.Namespace, receipt: Path, identity: dict, pass
             return {"ticket_id": ticket, "assignment_id": offer["assignment_id"],
                     "ticket_status": detail["status"], "assignment_state": state,
                     "sse_events": len(replay), "diff_sha256": diffs[0]["sha256"],
-                    "verification": finished[0]["response"]["verification"]["status"],
+                    "verification": verification_result["status"],
                     "mode": "real-model" if args.real_model else "controlled",
                     "model": config.model if args.real_model else None,
                     "usage": finished[0]["response"].get("usage")}

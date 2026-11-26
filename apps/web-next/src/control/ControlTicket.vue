@@ -11,6 +11,8 @@ import {
   type TicketDetail,
   type TimelineEvent,
 } from "./api";
+import { objectValue, verificationLabel } from "../utils/presentation";
+import { runtimeEventType, ticketEventDetails } from "./ticket-timeline";
 
 const route = useRoute();
 const router = useRouter();
@@ -36,6 +38,7 @@ const EVENT_TYPES = [
   "ticket.cancel_requested",
   "ticket.prompt_purged",
   "ticket.transitioned",
+  "ticket.status_changed",
   "ticket.failed",
   "daemon.event",
 ];
@@ -43,12 +46,30 @@ const EVENT_TYPES = [
 const diffArtifact = computed(
   () => artifacts.value.find((artifact) => artifact.kind === "diff") ?? null,
 );
+const timeline = computed(() => events.value.flatMap((event) => {
+  const details = ticketEventDetails(event);
+  return details ? [{ event, details }] : [];
+}));
+
+const terminalStatuses: Record<string, string> = {
+  "ticket.completed": "COMPLETED",
+  "ticket.failed": "FAILED",
+  "ticket.cancelled": "CANCELLED",
+};
 
 function appendEvent(event: TimelineEvent): void {
   if (events.value.some((row) => row.ticket_sequence === event.ticket_sequence)) return;
   events.value.push(event);
   events.value.sort((left, right) => left.ticket_sequence - right.ticket_sequence);
-  void loadArtifacts();
+  const status = event.type === "ticket.status_changed"
+    ? objectValue(event.payload).to
+    : event.type === "ticket.dispatched" ? "DISPATCHING" : terminalStatuses[event.type];
+  if (detail.value && typeof status === "string" && events.value.at(-1)?.ticket_sequence === event.ticket_sequence) {
+    detail.value.status = status;
+  }
+  if (terminalStatuses[event.type] || runtimeEventType(event) === "TaskFinished") {
+    void loadArtifacts();
+  }
 }
 
 function openStream(lastSequence: number): void {
@@ -135,12 +156,28 @@ onBeforeUnmount(() => {
       <div class="card">
         <h2>事件时间线</h2>
         <ol>
-          <li v-for="event in events" :key="event.ticket_sequence">
-            <span class="seq">#{{ event.ticket_sequence }}</span>
-            <strong>{{ event.type }}</strong>
-            <time>{{ event.emitted_at }}</time>
+          <li v-for="{ event, details } in timeline" :key="event.ticket_sequence">
+            <div class="event-heading">
+              <span class="seq">#{{ event.ticket_sequence }}</span>
+              <strong>{{ details.label }}</strong>
+              <span v-if="details.step !== undefined" class="step">第 {{ details.step }} 步</span>
+              <span v-if="details.status" class="event-status" :data-outcome="details.outcome">
+                {{ details.status }}
+              </span>
+              <time :datetime="event.emitted_at">{{ new Date(event.emitted_at).toLocaleString() }}</time>
+            </div>
+            <details v-if="details.output || details.checks?.length" class="event-details">
+              <summary>{{ details.checks?.length ? "查看宿主检查" : "查看执行结果" }}</summary>
+              <pre v-if="details.output" class="event-output">{{ details.output }}</pre>
+              <div v-for="(run, index) in details.checks" :key="index" class="check-run">
+                <strong>{{ run.label }}</strong>
+                <span class="event-status" :data-outcome="run.outcome">{{ verificationLabel(run.outcome) }}</span>
+                <span v-if="run.exitCode !== undefined" class="step">退出码 {{ run.exitCode }}</span>
+                <pre v-if="run.output" class="event-output">{{ run.output }}</pre>
+              </div>
+            </details>
           </li>
-          <li v-if="!events.length" class="empty">暂无事件</li>
+          <li v-if="!timeline.length" class="empty">暂无事件</li>
         </ol>
       </div>
 
@@ -199,7 +236,7 @@ h1 {
 }
 .grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 20px;
   margin-top: 20px;
 }
@@ -217,10 +254,35 @@ ol {
   max-height: 60vh;
   overflow: auto;
 }
-li {
+.event-heading {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   align-items: baseline;
+}
+.event-details {
+  margin: 4px 0 4px 44px;
+  font-size: 12px;
+}
+.event-details summary { cursor: pointer; }
+.check-run { margin: 8px 0; }
+.check-run > span { margin-left: 8px; }
+.step { color: #6b7280; font-size: 12px; }
+.event-status {
+  border-radius: 999px;
+  background: #f3f4f6;
+  padding: 2px 8px;
+  font-size: 12px;
+}
+.event-status[data-outcome="passed"] { background: #ecfdf3; color: #067647; }
+.event-status[data-outcome="failed"] { background: #fef3f2; color: #b42318; }
+.event-output {
+  padding: 8px;
+  background: #f3f4f6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 200px;
+  overflow: auto;
 }
 .seq {
   color: #888;
@@ -247,5 +309,8 @@ time {
 }
 .error {
   color: #b42318;
+}
+@media (max-width: 840px) {
+  .grid { grid-template-columns: minmax(0, 1fr); }
 }
 </style>
