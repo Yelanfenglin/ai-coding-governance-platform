@@ -452,7 +452,7 @@ def test_failure_in_one_partition_does_not_drop_other_batches() -> None:
     assert fake.seeks == [(bad_tp, 0)]
     # 另一个分区照常处理并提交到 1
     assert stats["applied"] == 1
-    assert fake.commits and fake.commits[0][good_tp] == 1
+    assert _offset(fake, good_tp) == 1
     assert bad_tp not in fake.commits[0]
 
 
