@@ -122,6 +122,21 @@ jobs:
         if: always() && matrix.app == 'apps/control-api'
         run: docker rm -f control-routing-test
 
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Web unit tests
+        run: npm run test:web
+      - name: Build web app
+        run: npm run build
+
   compose-baseline:
     runs-on: ubuntu-latest
     steps:
